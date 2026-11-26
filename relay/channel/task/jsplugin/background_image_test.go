@@ -45,7 +45,8 @@ func TestBackgroundImageDiagnostics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			output.Reset()
 			response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{tc.media}}, Body: io.NopCloser(strings.NewReader(tc.body))}
-			_, err := New(plugin).readSubmitEvents(t.Context(), response, map[string]any{"publicTaskId": "task_diagnostic", "requestBody": map[string]any{"n": 1}})
+			adaptor := New(plugin)
+			_, _, err := adaptor.readSubmitEvents(t.Context(), response, map[string]any{"publicTaskId": "task_diagnostic", "requestBody": map[string]any{"n": 1}}, submitEventStream{frameLimit: int64(adaptor.resultLimit())})
 			require.Error(t, err)
 			assert.Contains(t, output.String(), "task=task_diagnostic")
 			assert.Contains(t, output.String(), tc.diagnostic)

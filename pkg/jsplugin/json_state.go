@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Calcium-Ion/moejs/engine"
+	"github.com/MoeForge/moejs/engine"
 	"github.com/QuantumNous/new-api/common"
 )
 
@@ -16,8 +16,9 @@ const (
 	CapabilitySubmitSSEDelta = "submit-sse-delta@1"
 	CapabilityJSONOrder      = "json-order@1"
 	CapabilityDurationAuto   = "duration-auto@1"
-	MaxJSONToolBytes         = 1 << 20
+	MaxJSONToolBytes         = 1 << 20 // Default encoded JSON limit for the submit SSE accumulator.
 	MaxSubmitResultBytes     = 32 << 20
+	maxJSONCloneBytes        = 4 << 20
 	maxJSONToolDepth         = 32
 	maxJSONToolNodes         = 32768
 	maxJSONChanges           = 256
@@ -26,6 +27,38 @@ const (
 // HasCapability describes host APIs independently of a plugin's mutable globals.
 func HasCapability(name string) bool {
 	return name == CapabilityJSONClone || name == CapabilitySubmitSSEDelta || name == CapabilityJSONOrder || name == CapabilityDurationAuto
+}
+
+// ValidateJSONPath checks a path into a JSON document by the rules of a JSON
+// change path: at most 32 segments, each a string key or a non-negative
+// integer array index.
+func ValidateJSONPath(path []any) error {
+	if len(path) > maxJSONToolDepth {
+		return fmt.Errorf("JSON path must have at most %d segments", maxJSONToolDepth)
+	}
+	for _, segment := range path {
+		switch typed := segment.(type) {
+		case string:
+			if !utf8.ValidString(typed) {
+				return fmt.Errorf("JSON path keys must be valid strings")
+			}
+		case int:
+			if typed < 0 {
+				return fmt.Errorf("JSON path indices must be non-negative integers")
+			}
+		case int64:
+			if typed < 0 {
+				return fmt.Errorf("JSON path indices must be non-negative integers")
+			}
+		case float64:
+			if math.IsNaN(typed) || typed < 0 || typed > math.MaxInt32 || math.Trunc(typed) != typed {
+				return fmt.Errorf("JSON path indices must be non-negative integers")
+			}
+		default:
+			return fmt.Errorf("JSON path segments must be strings or integers")
+		}
+	}
+	return nil
 }
 
 // JSONState owns a request-local JSON result. Appended strings stay in Go and

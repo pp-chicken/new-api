@@ -15,12 +15,30 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/gin-gonic/gin"
 )
 
+// submitEventStream is how one SSE submission is read: client, when set, is
+// the client of a native route, which receives every upstream event as it
+// arrives, and frameLimit bounds each event.
+type submitEventStream struct {
+	client     *gin.Context
+	frameLimit int64
+}
+
 // readSubmitEvents owns only SSE framing and bounded JSON state. The plugin
-// interprets data, accumulates provider output and decides when it is complete.
-// No response bytes are written to the client at this boundary.
-func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Response, driverContext map[string]any) (_ any, readErr error) {
+// interprets data, accumulates provider output and decides when it is
+// complete. On a native route each event also reaches the client as the
+// vendor sent it, before the plugin reads it. Once one has, the client holds
+// vendor output and the submission settles instead of failing. The upstream
+// finished the stream when the plugin reports completion or the upstream
+// closes it, and the last result settles as usual. A stream that stops any
+// other way (a read error, the idle timeout or the submission deadline, a
+// failed hook, invalid state or changes, a size limit) is reported stopped:
+// the plugin did not see the end of the vendor's work, so its usage cannot
+// lower the reserved charge, and the client's stream is cut off rather than
+// closed. A result that invalid changes left half applied is never published.
+func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Response, driverContext map[string]any, stream submitEventStream) (_ any, stopped bool, readErr error) {
 	started := time.Now()
 	stage, media := "content_type", "other"
 	lines, events, bytesRead := 0, 0, 0
@@ -94,7 +112,7 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			a.diagnostics.ResponseBody = a.diagnosticBody(string(body))
 			a.captureTaskFailure(string(body))
 		}
-		return nil, fmt.Errorf("expected a text/event-stream submit response")
+		return nil, false, fmt.Errorf("expected a text/event-stream submit response")
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
@@ -107,7 +125,7 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 	timer := time.AfterFunc(idleTimeout, func() { cancel(fmt.Errorf("task submit stream idle timeout")) })
 	defer timer.Stop()
 
-	scanner := helper.NewStreamScanner(resp.Body, a.resultLimit()+1)
+	scanner := helper.NewStreamScanner(resp.Body, int(stream.frameLimit)+1)
 	hook := "parseSubmitEvent"
 	var accumulated *pluginruntime.JSONState
 	if pluginruntime.UsesSubmitEventDelta(a.plugin.Meta, a.plugin.Engine) {
@@ -117,12 +135,14 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 	var state any
 	var data []string
 	var eventName, lastID string
+	var frame strings.Builder
+	relayed, completed := false, false
 	frameBytes := 0
 	firstLine := true
 	stage = "read"
 	for scanner.Scan() {
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
+		if readErr = context.Cause(ctx); readErr != nil {
+			break
 		}
 		timer.Reset(idleTimeout)
 		line := scanner.Text()
@@ -140,7 +160,7 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 		if jsonStarted {
 			if imageJSON.Len()+len(line)+1 > a.resultLimit() {
 				stage = "json_size"
-				return nil, fmt.Errorf("task submit JSON response exceeds size limit")
+				return nil, false, fmt.Errorf("task submit JSON response exceeds size limit")
 			}
 			imageJSON.WriteString(line)
 			imageJSON.WriteByte('\n')
@@ -164,9 +184,14 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			}
 		}
 		frameBytes += len(line) + 1
-		if frameBytes > a.resultLimit() {
+		if int64(frameBytes) > stream.frameLimit {
 			stage = "event_size"
-			return nil, fmt.Errorf("task submit SSE event exceeds size limit")
+			readErr = fmt.Errorf("task submit SSE event exceeds size limit")
+			break
+		}
+		if stream.client != nil {
+			frame.WriteString(line)
+			frame.WriteByte('\n')
 		}
 		if jsonStarted {
 			if line != "" {
@@ -201,6 +226,11 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			continue
 		}
 		frameBytes = 0
+		if stream.client != nil {
+			relaySubmitEvent(stream.client, frame.String())
+			frame.Reset()
+			relayed = true
+		}
 		if len(data) == 0 {
 			eventName = ""
 			continue
@@ -224,37 +254,46 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 		stage = "plugin_hook"
 		value, err := a.plugin.Engine.Call(ctx, hook, driverContext, event, state)
 		if err != nil {
-			return nil, err
+			readErr = err
+			break
 		}
 		stage = "hook_result"
 		result, ok := value.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("%s must return an object", hook)
+			readErr = fmt.Errorf("%s must return an object", hook)
+			break
 		}
 		nextState, hasState := result["state"]
 		done, hasDone := result["done"].(bool)
 		if !hasState || !hasDone {
-			return nil, fmt.Errorf("%s must return state and a boolean done", hook)
+			readErr = fmt.Errorf("%s must return state and a boolean done", hook)
+			break
 		}
 		encoded, err := common.Marshal(nextState)
 		if err != nil {
-			return nil, fmt.Errorf("invalid submit stream state: %w", err)
+			readErr = fmt.Errorf("invalid submit stream state: %w", err)
+			break
 		}
 		if len(encoded) > maxTaskPluginPersistedJSONBytes {
-			return nil, fmt.Errorf("task submit stream state exceeds size limit")
+			readErr = fmt.Errorf("task submit stream state exceeds size limit")
+			break
 		}
 		if accumulated != nil {
 			stage = "accumulation"
 			if len(result) != 3 {
-				return nil, fmt.Errorf("parseSubmitEventDelta must return only changes, state and done")
+				readErr = fmt.Errorf("parseSubmitEventDelta must return only changes, state and done")
+				break
 			}
 			// Control state is separate from the full result and is the only
 			// snapshot passed back to JS on the next event.
 			if len(encoded) > 64<<10 {
-				return nil, fmt.Errorf("task submit stream control state exceeds size limit")
+				readErr = fmt.Errorf("task submit stream control state exceeds size limit")
+				break
 			}
 			if err = accumulated.Apply(ctx, result["changes"]); err != nil {
-				return nil, fmt.Errorf("invalid submit stream changes: %w", err)
+				readErr = fmt.Errorf("invalid submit stream changes: %w", err)
+				accumulated, state = nil, nil
+				break
 			}
 		}
 		// Keep the exact encoded-byte limit above. Plain JSON state goes back
@@ -265,32 +304,31 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 		} else {
 			var decoded any
 			if err = common.Unmarshal(encoded, &decoded); err != nil {
-				return nil, err
+				readErr = err
+				break
 			}
 			state = decoded
 		}
 		if done {
 			stage = "complete"
-			if accumulated != nil {
-				return accumulated.Value()
-			}
-			return state, nil
+			completed = true
+			break
 		}
 		data = nil
 		eventName = ""
 		stage = "read"
 	}
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
+	if !completed && readErr == nil {
+		readErr = context.Cause(ctx)
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read task submit stream: %w", err)
+	if !completed && readErr == nil && scanner.Err() != nil {
+		readErr = fmt.Errorf("read task submit stream: %w", scanner.Err())
 	}
-	if jsonStarted {
+	if readErr == nil && jsonStarted {
 		stage = "json_fallback"
 		var body map[string]any
 		if err := common.UnmarshalJsonStr(imageJSON.String(), &body); err != nil {
-			return nil, fmt.Errorf("invalid image JSON fallback response")
+			return nil, false, fmt.Errorf("invalid image JSON fallback response")
 		}
 		if a.diagnostics != nil {
 			a.diagnostics.ResponseKind = "body"
@@ -298,8 +336,41 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			a.captureTaskFailure(imageJSON.String())
 		}
 		// 图片数量和内容由 parseSubmitResponse 校验，读取成功不等于任务成功。
-		return body, nil
+		return body, false, nil
 	}
-	stage = "eof_before_completion"
-	return nil, fmt.Errorf("task submit stream ended before the plugin reported completion")
+	result := state
+	if accumulated != nil {
+		var valueErr error
+		if result, valueErr = accumulated.Value(); valueErr != nil && readErr == nil {
+			readErr = valueErr
+		}
+	}
+	switch {
+	case readErr == nil && completed:
+		return result, false, nil
+	case !relayed:
+		if readErr == nil {
+			stage = "eof_before_completion"
+			readErr = fmt.Errorf("task submit stream ended before the plugin reported completion")
+		}
+		return nil, false, readErr
+	case readErr == nil:
+		logger.LogDebug(stream.client, "task_plugin subsystem=adaptor event=relayed_stream_closed plugin=%q reason=eof_before_done", a.plugin.Meta.Key)
+		return result, false, nil
+	default:
+		logger.LogWarn(stream.client, common.LogText("task plugin %s settles a relayed submit stream that stopped early at the reserved quota: %s", a.plugin.Meta.Key, readErr.Error()))
+		// The client's stream is cut off rather than closed, so a downstream
+		// gateway relaying it keeps its reservation too.
+		_ = http.NewResponseController(stream.client.Writer).SetWriteDeadline(time.Now())
+		return result, true, nil
+	}
+}
+
+// relaySubmitEvent writes one upstream SSE event, as the vendor framed it, to
+// the client of a native route. The first event commits a 200 event-stream
+// response; a client that has left only misses the rest.
+func relaySubmitEvent(c *gin.Context, frame string) {
+	helper.SetEventStreamHeaders(c)
+	_, _ = c.Writer.WriteString(frame)
+	c.Writer.Flush()
 }

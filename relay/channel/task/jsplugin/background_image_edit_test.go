@@ -126,7 +126,7 @@ func TestBackgroundImageFramingDiagnostics(t *testing.T) {
 			adaptor := New(plugin)
 			adaptor.diagnostics = &types.TaskDiagnostics{}
 			response := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(tc.body))}
-			_, err := adaptor.readSubmitEvents(t.Context(), response, map[string]any{"publicTaskId": "task_framing", "requestBody": map[string]any{"action": "edit", "n": 1}})
+			_, _, err := adaptor.readSubmitEvents(t.Context(), response, map[string]any{"publicTaskId": "task_framing", "requestBody": map[string]any{"action": "edit", "n": 1}}, submitEventStream{frameLimit: int64(adaptor.resultLimit())})
 			if tc.name == "JSON伪装为SSE" {
 				require.NoError(t, err)
 				assert.Equal(t, "body", adaptor.diagnostics.ResponseKind)

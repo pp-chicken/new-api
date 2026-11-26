@@ -30,7 +30,7 @@ COPY . .
 COPY --from=builder /build/web/dist ./web/dist
 ARG VERSION
 RUN build_version="${VERSION:-$(tr -d '[:space:]' < VERSION)}" && \
-    go build -pgo="$(go list -m -f '{{.Dir}}' github.com/Calcium-Ion/moejs)/default.pgo" -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=${build_version:-v0.0.0-dev}'" -o new-api
+    go build -pgo="$(go list -m -f '{{.Dir}}' github.com/MoeForge/moejs)/default.pgo" -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=${build_version:-v0.0.0-dev}'" -o new-api
 
 FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
 
