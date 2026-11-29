@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"net/http"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/gin-gonic/gin"
 )
 
 const RequestMonitorRetention = 30 * time.Minute
@@ -24,6 +27,8 @@ type MonitoredBody struct {
 	Content     string `json:"content"`
 	TotalBytes  int64  `json:"total_bytes"`
 	Truncated   bool   `json:"truncated"`
+	// 提前停止读取时，TotalBytes 是已观察到的字节数下限。
+	IncompleteReason string `json:"incomplete_reason,omitempty"`
 }
 
 type monitorBodyBuffer struct {
@@ -205,10 +210,63 @@ type monitorRequestBody struct {
 	attempt     int
 	channelID   int
 	contentType string
+	// 仅入口请求补读剩余前缀，多读一个字节用于区分刚好达到上限和截断。
+	previewRemaining int64
 }
 
 func (b *monitorRequestBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	b.record.append(time.Now(), b.direction, b.attempt, b.channelID, b.contentType, p[:n])
+	if b.previewRemaining > 0 {
+		b.previewRemaining = max(0, b.previewRemaining-int64(n))
+		if err != nil {
+			b.previewRemaining = 0
+		}
+	}
 	return n, err
+}
+
+// CaptureRejectedMonitorRequestBody 在分发器已决定拒绝请求、尚未写出错误时补采原始正文。
+func CaptureRejectedMonitorRequestBody(c *gin.Context) {
+	body, ok := c.Request.Body.(*monitorRequestBody)
+	if !ok || body.previewRemaining == 0 || c.Request.Method != http.MethodPost || c.Request.Context().Err() != nil {
+		return
+	}
+	record := body.record
+	record.store.mu.Lock()
+	available := record.released == "" && time.Now().Before(record.expiresAt)
+	record.store.mu.Unlock()
+	if !available {
+		return
+	}
+
+	// 慢上传不能一直占住已经确定的错误响应。截止时间只用于当前失败请求。
+	controller := http.NewResponseController(c.Writer)
+	deadline := time.Now().Add(time.Second)
+	if d, ok := c.Request.Context().Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	reason := "capture_limit"
+	if err := controller.SetReadDeadline(deadline); err != nil {
+		reason = "read_deadline_unavailable"
+		record.append(time.Now(), body.direction, 0, 0, body.contentType, nil)
+	} else {
+		_, err := io.CopyN(io.Discard, body, body.previewRemaining)
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			reason = monitorError(err)
+		}
+	}
+
+	record.store.mu.Lock()
+	defer record.store.mu.Unlock()
+	for _, captured := range record.bodies {
+		if captured.Direction == body.direction {
+			captured.IncompleteReason = reason
+			captured.Truncated = true
+			break
+		}
+	}
 }

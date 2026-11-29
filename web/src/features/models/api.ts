@@ -71,6 +71,15 @@ export async function getModel(id: number): Promise<GetModelResponse> {
   return res.data
 }
 
+export async function getCodexModelListing(modelName: string) {
+  const res = await api.get<{
+    success: boolean
+    message?: string
+    data: boolean
+  }>('/api/models/codex_listing', { params: { model_name: modelName } })
+  return res.data
+}
+
 /**
  * Create new model
  */

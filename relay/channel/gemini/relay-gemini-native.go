@@ -1,9 +1,14 @@
 package gemini
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -94,9 +99,47 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 	return usage, nil
 }
 
-func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
-	helper.SetEventStreamHeaders(c)
+func nativeGeminiStreamSplit(resp *http.Response) bufio.SplitFunc {
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json") {
+		return bufio.ScanLines
+	}
+	return func(data []byte, atEOF bool) (int, []byte, error) {
+		raw := bytes.TrimSpace(data)
+		if len(raw) == 0 || raw[0] != '{' {
+			// 部分上游会用 JSON 响应头发送真正的 SSE，仍需立即转发首帧。
+			return bufio.ScanLines(data, atEOF)
+		}
+		if !atEOF {
+			return 0, nil, nil
+		}
+		// 保留签名、未知字段和数字精度，多行 JSON 只占一个 SSE 事件。
+		payload, err := common.Marshal(common.RawMessage(raw))
+		if err != nil {
+			return 0, nil, err
+		}
+		if !ojson.GetBytes(payload, "candidates.0").IsObject() &&
+			ojson.GetBytes(payload, "promptFeedback.blockReason").Str == "" &&
+			ojson.GetBytes(payload, "error").Type == ojson.Null {
+			return 0, nil, errors.New("Gemini response contains no candidates or prompt block reason")
+		}
+		return len(data), append([]byte("data: "), payload...), nil
+	}
+}
 
+func nativeGeminiResponseError(raw string) *types.NewAPIError {
+	upstream := dto.GeneralErrorResponse{Error: common.RawMessage(raw)}
+	if detail := upstream.TryToOpenAIError(); detail != nil {
+		return types.WithOpenAIError(*detail, http.StatusBadGateway)
+	}
+	message := upstream.ToMessage()
+	if message == "" {
+		message = "Gemini upstream returned an error"
+	}
+	return types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+}
+
+func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		err := helper.StringData(c, data)
 		if err != nil {

@@ -118,7 +118,11 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+	StreamScannerHandlerWithSplit(c, resp, info, bufio.ScanLines, dataHandler)
+}
 
+// StreamScannerHandlerWithSplit 允许适配器将上游响应拆成 SSE 行，并沿用相同的大小限制、超时和取消处理。
+func StreamScannerHandlerWithSplit(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, split bufio.SplitFunc, dataHandler func(data string, sr *StreamResult)) {
 	if resp == nil || dataHandler == nil {
 		return
 	}
@@ -189,7 +193,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
 	defer cleanup()
 
-	scanner.Split(bufio.ScanLines)
+	scanner.Split(split)
 	copyCodexSSEHeaders(c, resp)
 	SetEventStreamHeaders(c)
 

@@ -26,6 +26,7 @@ import { api } from '@/lib/api'
 
 import { RequestMonitor } from '..'
 import type { MonitoredRequest } from '../api'
+import { RequestBodies } from '../request-bodies'
 
 const request = {
   id: 'request-123',
@@ -194,6 +195,31 @@ it('请求详情展示原始正文、切换上游正文并复制，列表说明�
   await waitFor(() =>
     expect(writeText).toHaveBeenCalledWith(JSON.stringify(recorded, null, 2))
   )
+})
+
+it.each([
+  ['capture_limit', 'Body truncated at the capture limit.'],
+  ['timeout', 'timeout'],
+])('补采因 %s 中止时显示字节数下限及原因', (reason, message) => {
+  render(
+    <RequestBodies
+      data={{
+        ...request,
+        bodies: [
+          {
+            direction: 'request',
+            encoding: 'utf-8',
+            content: 'partial',
+            total_bytes: 7,
+            truncated: true,
+            incomplete_reason: reason,
+          },
+        ],
+      }}
+    />
+  )
+  expect(screen.getByText(/≥ 7 B/)).toBeVisible()
+  expect(screen.getByText(message, { exact: false })).toBeVisible()
 })
 
 it('正文被缓存容量限制淘汰时显示原因', async () => {

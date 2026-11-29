@@ -117,6 +117,8 @@ func Distribute() func(c *gin.Context) {
 				})
 			}
 			if selectErr != nil {
+				common.SetContextKey(c, constant.ContextKeyOriginalModel, modelRequest.Model)
+				service.CaptureRejectedMonitorRequestBody(c)
 				if selectErr.FilterKind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, selectErr.Channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 				}

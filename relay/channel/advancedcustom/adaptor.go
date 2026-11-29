@@ -524,14 +524,18 @@ func shouldUseGeminiStreamURL(converter string, info *relaycommon.RelayInfo) boo
 	return info != nil &&
 		info.IsStream &&
 		(converter == relayconvert.ConverterOpenAIChatToGeminiContent ||
-			converter == relayconvert.ConverterOpenAIResponsesToGemini)
+			converter == relayconvert.ConverterOpenAIResponsesToGemini ||
+			(converter == relayconvert.ConverterNone && info.RelayFormat == types.RelayFormatGemini))
 }
 
 func useGeminiStreamGenerateContentURL(parsedURL *url.URL) {
-	if strings.Contains(parsedURL.Path, ":generateContent") {
-		parsedURL.Path = strings.Replace(parsedURL.Path, ":generateContent", ":streamGenerateContent", 1)
+	if prefix, ok := strings.CutSuffix(parsedURL.Path, ":generateContent"); ok {
+		parsedURL.Path = prefix + ":streamGenerateContent"
+		if rawPrefix, ok := strings.CutSuffix(parsedURL.RawPath, "generateContent"); ok {
+			parsedURL.RawPath = rawPrefix + "streamGenerateContent"
+		}
 	}
-	if strings.Contains(parsedURL.Path, ":streamGenerateContent") {
+	if strings.HasSuffix(parsedURL.Path, ":streamGenerateContent") {
 		query := parsedURL.Query()
 		query.Set("alt", "sse")
 		parsedURL.RawQuery = query.Encode()

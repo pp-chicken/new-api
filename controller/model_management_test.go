@@ -23,6 +23,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -107,6 +108,92 @@ func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path 
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), output), recorder.Body.String())
 	}
 	return recorder
+}
+
+func TestCodexCatalogModelConfiguration(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			originalSelfUse := operation_setting.SelfUseModeEnabled
+			operation_setting.SelfUseModeEnabled = true
+			t.Cleanup(func() { operation_setting.SelfUseModeEnabled = originalSelfUse })
+			require.NoError(t, db.Create(&[]model.Ability{
+				{Group: "default", Model: "gpt-5.5", ChannelId: 1, Enabled: true},
+				{Group: "default", Model: "custom-text", ChannelId: 1, Enabled: true},
+				{Group: "default", Model: "custom-other", ChannelId: 1, Enabled: true},
+				{Group: "private", Model: "custom-private", ChannelId: 1, Enabled: true},
+			}).Error)
+
+			list := func(allowed map[string]bool) []string {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/codex/models", nil)
+				common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, allowed != nil)
+				common.SetContextKey(c, constant.ContextKeyTokenModelLimit, allowed)
+				ListCodexModels(c)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				var result struct {
+					Models []map[string]any `json:"models"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+				names := make([]string, 0, len(result.Models))
+				for _, item := range result.Models {
+					name := item["slug"].(string)
+					names = append(names, name)
+					if name == "custom-text" {
+						assert.Equal(t, name, item["display_name"])
+						assert.Equal(t, "list", item["visibility"])
+						assert.Equal(t, []any{"text"}, item["input_modalities"])
+						assert.Equal(t, []any{}, item["supported_reasoning_levels"])
+						assert.NotEmpty(t, item["base_instructions"])
+					}
+				}
+				return names
+			}
+			save := func(handler gin.HandlerFunc, method string, body map[string]any) model.Model {
+				var saved struct {
+					Success bool
+					Data    model.Model
+				}
+				response := modelManagementRequest(t, handler, method, "/api/models/", body, &saved)
+				require.True(t, saved.Success, response.Body.String())
+				return saved.Data
+			}
+			checked := func(name string) bool {
+				var result struct{ Success, Data bool }
+				modelManagementRequest(t, GetCodexModelListing, http.MethodGet, "/api/models/codex_listing?model_name="+name, nil, &result)
+				require.True(t, result.Success)
+				return result.Data
+			}
+
+			assert.Equal(t, []string{"gpt-5.5"}, list(nil))
+			assert.True(t, checked("gpt-5.5"))
+			assert.False(t, checked("custom-text"))
+			save(CreateModelMeta, http.MethodPost, map[string]any{"model_name": "custom-", "name_rule": model.NameRulePrefix, "codex_listed": true})
+			builtin := save(CreateModelMeta, http.MethodPost, map[string]any{"model_name": "gpt-5.5", "codex_listed": false})
+			exact := save(CreateModelMeta, http.MethodPost, map[string]any{"model_name": "custom-other", "codex_listed": false})
+			assert.True(t, checked("custom-text"))
+			assert.False(t, checked("custom-other"))
+			assert.Equal(t, []string{"custom-text"}, list(nil))
+			assert.Empty(t, list(map[string]bool{"gpt-5.5": true, "custom-private": true}))
+
+			// 旧客户端编辑其他元数据时必须保留显式关闭，重新开启后恢复内置条目的顺序与能力。
+			oldEdit := save(UpdateModelMeta, http.MethodPut, map[string]any{"id": builtin.Id, "model_name": "gpt-5.5", "description": "updated"})
+			require.NotNil(t, oldEdit.CodexListed)
+			assert.False(t, *oldEdit.CodexListed)
+			save(UpdateModelMeta, http.MethodPut, map[string]any{"id": builtin.Id, "model_name": "gpt-5.5", "codex_listed": true})
+			save(UpdateModelMeta, http.MethodPut, map[string]any{"id": exact.Id, "model_name": "custom-other", "codex_listed": true})
+			assert.Equal(t, []string{"gpt-5.5", "custom-other", "custom-text"}, list(nil))
+			save(UpdateModelMeta, http.MethodPut, map[string]any{"id": exact.Id, "model_name": "custom-other", "codex_listed": false})
+			assert.Equal(t, []string{"gpt-5.5", "custom-text"}, list(nil))
+			operation_setting.SelfUseModeEnabled = false
+			assert.NotContains(t, list(nil), "custom-text")
+		})
+	}
 }
 
 func TestModelPricingConversionDatabaseMatrix(t *testing.T) {

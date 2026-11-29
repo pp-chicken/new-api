@@ -4,11 +4,14 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
 
@@ -66,7 +69,64 @@ var loadCodexModelCatalog = sync.OnceValues(func() ([]codexCatalogEntry, error) 
 	return entries, nil
 })
 
-// ListCodexModels 返回 Codex 原生 ModelsResponse，与当前令牌可见模型取交集。
+// GetCodexModelListing 返回模型配置的有效开关值，包括匹配规则及内置目录默认值。
+func GetCodexModelListing(c *gin.Context) {
+	name := c.Query("model_name")
+	if name == "" {
+		common.ApiErrorT(c, "Model name cannot be empty")
+		return
+	}
+	overrides, err := model.GetCodexModelOverrides([]string{name})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if policy := overrides[name]; policy != nil {
+		common.ApiSuccess(c, *policy.CodexListed)
+		return
+	}
+	catalog, err := loadCodexModelCatalog()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, slices.ContainsFunc(catalog, func(entry codexCatalogEntry) bool { return entry.slug == name }))
+}
+
+// 自定义条目只声明文本输入。上下文窗口、推理档位及专用传输能力需要模型自身提供。
+func customCodexModel(name, description string) gin.H {
+	const instructions = "You are a coding assistant working with the user in their workspace."
+	return gin.H{
+		"slug":                                 name,
+		"display_name":                         name,
+		"description":                          description,
+		"visibility":                           "list",
+		"supported_in_api":                     true,
+		"priority":                             99,
+		"base_instructions":                    instructions,
+		"model_messages":                       gin.H{"instructions_template": instructions},
+		"shell_type":                           "shell_command",
+		"truncation_policy":                    gin.H{"mode": "bytes", "limit": 10000},
+		"input_modalities":                     []string{"text"},
+		"context_window":                       nil,
+		"supported_reasoning_levels":           []string{},
+		"default_reasoning_level":              nil,
+		"supports_reasoning_summaries":         false,
+		"supports_reasoning_summary_parameter": false,
+		"support_verbosity":                    false,
+		"default_verbosity":                    nil,
+		"experimental_supported_tools":         []string{},
+		"supports_parallel_tool_calls":         false,
+		"apply_patch_tool_type":                nil,
+		"upgrade":                              nil,
+		"availability_nux":                     nil,
+		"prefer_websockets":                    false,
+		"use_responses_lite":                   false,
+		"supports_reasoning_effort_updates":    false,
+	}
+}
+
+// ListCodexModels 将目录开关应用于当前令牌可见的模型。
 func ListCodexModels(c *gin.Context) {
 	modelNames, _, err := getVisibleModelNames(c)
 	if err != nil {
@@ -78,14 +138,27 @@ func ListCodexModels(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": i18n.T(c, i18n.MsgModelCatalogUnavailable), "type": "server_error"}})
 		return
 	}
+	overrides, err := model.GetCodexModelOverrides(modelNames)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": i18n.T(c, i18n.MsgDatabaseError), "type": "server_error"}})
+		return
+	}
 	visible := make(map[string]bool, len(modelNames))
 	for _, name := range modelNames {
 		visible[name] = true
 	}
-	models := make([]json.RawMessage, 0, len(modelNames))
+	models := make([]any, 0, len(modelNames))
 	for _, entry := range catalog {
-		if visible[entry.slug] {
+		policy := overrides[entry.slug]
+		if visible[entry.slug] && (policy == nil || *policy.CodexListed) {
 			models = append(models, entry.data)
+		}
+		delete(visible, entry.slug)
+	}
+	// 内置条目保留上游顺序，同优先级的自定义模型按名称稳定排序。
+	for _, name := range slices.Sorted(maps.Keys(visible)) {
+		if policy := overrides[name]; policy != nil && *policy.CodexListed {
+			models = append(models, customCodexModel(name, policy.Description))
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"models": models})

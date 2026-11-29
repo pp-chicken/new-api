@@ -83,6 +83,7 @@ export function RequestBodies(props: { data: MonitoredRequest }) {
             <div className='flex flex-wrap items-center gap-3 text-xs'>
               <span className='break-all'>
                 {body.content_type || '—'} · {body.encoding} ·{' '}
+                {body.incomplete_reason ? '≥ ' : ''}
                 {formatNumber(body.total_bytes, locale)} B
               </span>
               {!!body.channel_id && (
@@ -101,7 +102,10 @@ export function RequestBodies(props: { data: MonitoredRequest }) {
             </div>
             {body.truncated && (
               <p className='text-xs text-amber-700 dark:text-amber-400'>
-                {t('Body truncated at the capture limit.')}
+                {body.incomplete_reason &&
+                body.incomplete_reason !== 'capture_limit'
+                  ? `${t('Incomplete reason')} · ${body.incomplete_reason}`
+                  : t('Body truncated at the capture limit.')}
               </p>
             )}
             {body.encoding === 'base64' && (

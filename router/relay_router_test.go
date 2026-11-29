@@ -1,16 +1,23 @@
 package router
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -18,6 +25,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/networktest"
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -27,6 +36,152 @@ import (
 )
 
 var networkTestUserSequence atomic.Int64
+
+func TestNativeGeminiGenerationThroughAdvancedCustom(t *testing.T) {
+	h := newRelayHarness(t)
+	const modelPath = "/v1beta/models/gemini-2.5-flash:"
+	const upstreamPath = "/v1beta/models/cpa-model:"
+	const request = `{"contents":[{"role":"user","parts":[{"text":"你好，自我介绍一下"}]}]}`
+	const reply = `{
+		"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"摘要"},{"text":"你好！\n我是助手。","thoughtSignature":"sig-test"}]},"finishReason":"STOP"}],
+		"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"totalTokenCount":120},
+		"modelVersion":"cpa-model","responseId":"test-response","extra":{"value":9007199254740993}
+	}`
+	channel := h.newChannel(constant.ChannelTypeAdvancedCustom, "test-cpa-key")
+	channel.Models = "gemini-2.5-flash"
+	channel.ModelMapping = common.GetPointer(`{"gemini-2.5-flash":"cpa-model"}`)
+	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
+		IncomingPath: "/v1beta/models/{model}:generateContent",
+		UpstreamPath: "/v1beta/models/{model}:generateContent?tenant=test",
+		Auth:         &dto.AdvancedCustomRouteAuth{Type: dto.AdvancedCustomAuthTypeQuery, Name: "key", Value: "{api_key}"},
+	}}}})
+	h.install(t, channel)
+	oldRetries := common.RetryTimes
+	common.RetryTimes = 0
+	t.Cleanup(func() { common.RetryTimes = oldRetries })
+
+	h.upstream.respond = respondWith(http.StatusOK, "application/json; charset=utf-8", reply)
+	unary := h.post(t, modelPath+"generateContent", request)
+	require.Equal(t, http.StatusOK, unary.status, unary.body)
+	require.JSONEq(t, reply, unary.body)
+	stream := h.post(t, modelPath+"streamGenerateContent", request)
+	require.Equal(t, http.StatusOK, stream.status, stream.body)
+	captured := h.upstream.captured()
+	require.Len(t, captured, 2)
+	assert.Equal(t, upstreamPath+"generateContent?key=test-cpa-key&tenant=test", captured[0].URL)
+	assert.Equal(t, upstreamPath+"streamGenerateContent?alt=sse&key=test-cpa-key&tenant=test", captured[1].URL)
+	assert.Equal(t, "text/event-stream", stream.header.Get("Content-Type"))
+	line, ok := strings.CutPrefix(stream.body, "data: ")
+	require.True(t, ok, "客户端应收到回答正文")
+	line, ok = strings.CutSuffix(line, "\n\n")
+	require.True(t, ok)
+	assert.NotContains(t, line, "\n")
+	require.JSONEq(t, reply, line)
+	assert.Contains(t, line, "9007199254740993")
+	assert.Positive(t, unary.quota)
+	assert.Equal(t, unary.quota, stream.quota)
+	assert.Equal(t, 100, stream.log.PromptTokens)
+	assert.Equal(t, 20, stream.log.CompletionTokens)
+
+	rows := service.RequestMonitorSnapshots()
+	require.NotEmpty(t, rows)
+	detail, ok := service.RequestMonitorDetail(rows[0].ID)
+	require.True(t, ok)
+	assert.Equal(t, channel.Id, detail.ChannelID)
+	assert.Equal(t, "completed", detail.StreamOutcome)
+	assert.Equal(t, len(stream.body), detail.Bytes)
+	require.NotEmpty(t, detail.Bodies)
+	body := detail.Bodies[len(detail.Bodies)-1]
+	assert.Equal(t, "response", body.Direction)
+	assert.Equal(t, stream.body, body.Content)
+
+	t.Run("首帧在上游结束前到达", func(t *testing.T) {
+		const first = `{"candidates":[{"content":{"parts":[{"text":"第一段"}]}}]}`
+		const last = `{"candidates":[{"finishReason":"STOP"}]}`
+		const usage = `{"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`
+		release := make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
+		h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+first+"\n\n")
+			w.(http.Flusher).Flush()
+			<-release
+			_, _ = io.WriteString(w, "data: "+last+"\n\ndata: "+usage+"\n\n")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.gateway.URL+modelPath+"streamGenerateContent", strings.NewReader(request))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Goog-Api-Key", relayTestToken)
+		resp, err := h.gateway.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		reader := bufio.NewReader(resp.Body)
+		data, err := reader.ReadString('\n')
+		require.NoError(t, err)
+		assert.Equal(t, "data: "+first+"\n", data)
+		finish()
+		rest, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		assert.Equal(t, "\ndata: "+last+"\n\ndata: "+usage+"\n\n", string(rest))
+		h.waitIdle(t)
+	})
+
+	t.Run("完整的提示拦截结果", func(t *testing.T) {
+		const blocked = `{"promptFeedback":{"blockReason":"SAFETY"},"responseId":"blocked-1"}`
+		h.upstream.respond = respondWith(http.StatusOK, "application/json", blocked)
+		result := h.post(t, modelPath+"streamGenerateContent", request)
+		require.Equal(t, http.StatusOK, result.status)
+		assert.Equal(t, "data: "+blocked+"\n\n", result.body)
+	})
+
+	t.Run("首帧后的上游错误只回传一次", func(t *testing.T) {
+		common.RetryTimes = 2
+		t.Cleanup(func() { common.RetryTimes = 0 })
+		const first = `{"candidates":[{"content":{"parts":[{"text":"已送达"}]}}]}`
+		const failure = `{"error":{"code":"channel:upstream_busy","message":"CPA busy"}}`
+		before := len(h.upstream.captured())
+		h.upstream.respond = respondWith(http.StatusOK, "text/event-stream", "data: "+first+"\n\ndata: "+failure+"\n\n")
+		result := h.post(t, modelPath+"streamGenerateContent", request)
+		assert.Equal(t, http.StatusOK, result.status)
+		frames := strings.Split(strings.TrimSuffix(result.body, "\n\n"), "\n\n")
+		require.Len(t, frames, 2)
+		assert.Equal(t, "data: "+first, frames[0])
+		assert.Contains(t, frames[1], `"error"`)
+		assert.Contains(t, frames[1], "CPA busy")
+		assert.Len(t, h.upstream.captured(), before+1)
+		assert.Zero(t, result.quota)
+		rows := service.RequestMonitorSnapshots()
+		require.NotEmpty(t, rows)
+		assert.Equal(t, "failed", rows[0].State)
+		assert.Equal(t, "failed", rows[0].StreamOutcome)
+	})
+
+	for _, tc := range []struct{ name, mime, data string }{
+		{"空流", "text/event-stream", ": 心跳\n\ndata: [DONE]\n\n"},
+		{"无效 JSON", "application/json", "{broken"},
+		{"空对象", "application/json", "{}"},
+		{"仅报告用量的完整响应", "application/json", `{"usageMetadata":{"totalTokenCount":120}}`},
+		{"空错误字段", "application/json", `{"error":null}`},
+		{"上游错误对象", "application/json", `{"error":{"code":"upstream_busy","message":"CPA busy"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.upstream.respond = respondWith(http.StatusOK, tc.mime, tc.data)
+			result := h.post(t, modelPath+"streamGenerateContent", request)
+			assert.Equal(t, http.StatusBadGateway, result.status, result.body)
+			assert.Contains(t, result.body, `"error"`)
+			if tc.name == "上游错误对象" {
+				assert.Contains(t, result.body, "CPA busy")
+			}
+			assert.Zero(t, result.quota)
+			rows := service.RequestMonitorSnapshots()
+			require.NotEmpty(t, rows)
+			assert.Equal(t, "failed", rows[0].State)
+		})
+	}
+}
 
 func TestNetworkTestRouteAuthenticationAndLimits(t *testing.T) {
 	setupRelayRouterTestDB(t)
@@ -327,6 +482,84 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
+func TestGeminiRequestMonitorOnChannelSelectionFailure(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, i18n.Init())
+	user := model.User{Username: "monitor-user", Status: common.UserStatusEnabled, Group: "svip", Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	const token = "monitorfixturekey"
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Name: "antigravity", Key: token, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetRelayRouter(engine)
+	server := httptest.NewServer(engine)
+	t.Cleanup(server.Close)
+
+	const raw = "{\n  \"contents\": [{\"parts\": [{\"text\": \"保留原文\"}]}]\n}"
+	for _, tc := range []struct {
+		name, path, input, incomplete string
+		chunked, gzipBody             bool
+	}{
+		{name: "原始正文与模型动作", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", input: raw},
+		{name: "分块空正文", path: "/v1/models/gemini-4-neon:generateContent", chunked: true},
+		{name: "超过监看上限的分块正文", path: "/v1beta/models/gemini-4-neon:generateContent", input: strings.Repeat("x", service.RequestMonitorBodyLimit+128), chunked: true, incomplete: "capture_limit"},
+		{name: "压缩上传", path: "/v1beta/models/gemini-4-neon:generateContent", input: raw, gzipBody: true},
+		{name: "压缩上传中断", path: "/v1beta/models/gemini-4-neon:generateContent", input: raw, gzipBody: true, incomplete: "unexpected_eof"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload io.Reader = strings.NewReader(tc.input)
+			if tc.gzipBody {
+				var compressed bytes.Buffer
+				w := gzip.NewWriter(&compressed)
+				_, err := io.WriteString(w, tc.input)
+				require.NoError(t, err)
+				require.NoError(t, w.Close())
+				if tc.incomplete != "" {
+					compressed.Truncate(compressed.Len() - 1)
+				}
+				payload = &compressed
+			}
+			if tc.chunked {
+				payload = io.NopCloser(payload)
+			}
+			req, err := http.NewRequest(http.MethodPost, server.URL+tc.path+"?key="+token+"&alt=sse", payload)
+			require.NoError(t, err)
+			if tc.gzipBody {
+				req.Header.Set("Content-Encoding", "gzip")
+			}
+			req.Header.Set("Content-Type", "application/json")
+			response, err := server.Client().Do(req)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			responseBody, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+			require.Contains(t, string(responseBody), `"code":"model_not_found"`)
+
+			detail, ok := service.RequestMonitorDetail(response.Header.Get(common.RequestIdKey))
+			require.True(t, ok)
+			assert.Equal(t, tc.path, detail.Path)
+			assert.Equal(t, "gemini-4-neon", detail.Model)
+			assert.Equal(t, "antigravity", detail.TokenName)
+			assert.Empty(t, detail.Upstreams)
+			require.Len(t, detail.Bodies, 2)
+			requestBody := detail.Bodies[0]
+			assert.Equal(t, "request", requestBody.Direction)
+			assert.Equal(t, "application/json", requestBody.ContentType)
+			assert.Equal(t, tc.input[:min(len(tc.input), service.RequestMonitorBodyLimit)], requestBody.Content)
+			assert.Equal(t, int64(min(len(tc.input), service.RequestMonitorBodyLimit+1)), requestBody.TotalBytes)
+			assert.Equal(t, tc.incomplete, requestBody.IncompleteReason)
+			assert.Equal(t, tc.incomplete != "", requestBody.Truncated)
+			assert.Equal(t, "response", detail.Bodies[1].Direction)
+			assert.Equal(t, string(responseBody), detail.Bodies[1].Content)
+			diagnostic, err := common.Marshal(detail)
+			require.NoError(t, err)
+			assert.NotContains(t, string(diagnostic), token)
+		})
+	}
+}
+
 func setupRelayRouterTestDB(t *testing.T) {
 	t.Helper()
 
@@ -366,6 +599,7 @@ func setupRelayRouterTestDB(t *testing.T) {
 // 验证真实路由、中间件和目录协议，避免只测试 JSON 拼装。
 func TestCodexModelCatalog(t *testing.T) {
 	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Model{}))
 	require.NoError(t, i18n.Init())
 	originalSelfUseMode := operation_setting.SelfUseModeEnabled
 	operation_setting.SelfUseModeEnabled = false

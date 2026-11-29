@@ -65,7 +65,10 @@ func (p *proxy) withDefaultToken(next http.Handler, listen, tokenFile string) (h
 		return nil
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/v1/") && len(r.Header.Values("Authorization")) == 0 {
+		gemini := geminiModelsPath(r.URL.Path) != ""
+		hasCredentials := len(r.Header.Values("Authorization")) > 0 ||
+			(gemini && (len(r.Header.Values("X-Goog-Api-Key")) > 0 || r.URL.Query().Has("key")))
+		if (gemini || strings.HasPrefix(r.URL.Path, "/v1/")) && !hasCredentials {
 			peer, _, _ := net.SplitHostPort(r.RemoteAddr)
 			if !net.ParseIP(peer).IsLoopback() || !localHost((&url.URL{Host: r.Host}).Hostname()) || r.Header.Get("Origin") != "" || r.Header.Get("Sec-Fetch-Site") != "" {
 				http.Error(w, "此请求不能使用本机默认令牌", http.StatusForbidden)

@@ -43,6 +43,7 @@ type Model struct {
 	SupportedEndpoints []string       `json:"supported_endpoints,omitempty" gorm:"-"`
 	Status             int            `json:"status" gorm:"default:1"`
 	SyncOfficial       int            `json:"sync_official" gorm:"default:1"`
+	CodexListed        *bool          `json:"codex_listed,omitempty"` // 未设置时沿用 Codex 目录默认值。
 	CreatedTime        int64          `json:"created_time" gorm:"bigint"`
 	UpdatedTime        int64          `json:"updated_time" gorm:"bigint"`
 	DeletedAt          gorm.DeletedAt `json:"-" gorm:"index;uniqueIndex:uk_model_name_delete_at,priority:2"`
@@ -97,6 +98,23 @@ func resolveModelMetadata(records []Model, names []string) map[string]*Model {
 		}
 	}
 	return resolved
+}
+
+// GetCodexModelOverrides 仅匹配显式设置的规则，未配置的模型继续使用内置目录。
+func GetCodexModelOverrides(names []string) (map[string]*Model, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	var records []Model
+	query := DB.Select("model_name", "name_rule", "codex_listed", "description").Where("codex_listed IS NOT NULL")
+	if len(names) == 1 {
+		query = query.Where("(name_rule <> ? OR model_name = ?)", NameRuleExact, names[0])
+	}
+	err := query.Order("id").Find(&records).Error
+	if err != nil {
+		return nil, err
+	}
+	return resolveModelMetadata(records, names), nil
 }
 
 // FillModelSquareStates applies the same metadata policy as the public catalog
@@ -264,8 +282,19 @@ func (mi *Model) Update() error {
 			return err
 		}
 		mi.UpdatedTime = common.GetTimestamp()
+		fields := []string{"model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time"}
+		// 老客户端保存其他资料时保留已经设置的开关。
+		if mi.CodexListed != nil {
+			fields = append(fields, "codex_listed")
+		} else {
+			var stored Model
+			if err := tx.Select("codex_listed").First(&stored, mi.Id).Error; err != nil {
+				return err
+			}
+			mi.CodexListed = stored.CodexListed
+		}
 		return tx.Model(&Model{}).Where("id = ?", mi.Id).
-			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
+			Select(fields).Updates(mi).Error
 	})
 }
 

@@ -142,13 +142,32 @@ func StartRequestMonitor(c *gin.Context) {
 		Kind: "http", Method: c.Request.Method, Path: c.FullPath(), State: "running",
 		Upstreams: []MonitoredUpstream{}, Events: []PolicyEvent{},
 	}}
+	if parent, isWSCall := c.Request.Context().Value(monitorParentKey{}).(*requestMonitorTrace); isWSCall {
+		trace.data.Kind = "ws_request"
+		if parent != nil {
+			trace.data.ParentID = parent.data.ID
+		}
+	}
+	if trace.data.Path == "/v1beta/models/*path" || trace.data.Path == "/v1/models/*path" {
+		// Gemini 的模型和动作都在路径中；查询参数可能包含 API 密钥。
+		path := c.Request.URL.EscapedPath()
+		const maxPathBytes = 1024
+		trace.data.Path = strings.Clone(path[:min(len(path), maxPathBytes)])
+		trace.data.Truncated = len(path) > maxPathBytes
+	}
 	if trace.data.ID == "" {
 		trace.data.ID = common.NewRequestId()
 	}
 	trace.data.captureIdentity(c)
 	trace.bodies = requestMonitorBodies.start(trace.data.ExpiresAt)
 	if c.Request.Body != nil {
-		c.Request.Body = &monitorRequestBody{ReadCloser: c.Request.Body, record: trace.bodies, direction: "request", contentType: c.GetHeader("Content-Type")}
+		c.Request.Body = &monitorRequestBody{
+			ReadCloser:       c.Request.Body,
+			record:           trace.bodies,
+			direction:        "request",
+			contentType:      c.GetHeader("Content-Type"),
+			previewRemaining: RequestMonitorBodyLimit + 1,
+		}
 	}
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), monitorContextKey{}, trace))
 	requestMonitor.mu.Lock()
@@ -183,7 +202,7 @@ func FinishRequestMonitor(c *gin.Context, writeErr error, panicked bool) {
 		return
 	}
 	d.Model = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
-	d.Model = d.Model[:min(len(d.Model), 256)]
+	d.Model = strings.Clone(d.Model[:min(len(d.Model), 256)])
 	d.ChannelID = c.GetInt("channel_id")
 	d.Status, d.Bytes = c.Writer.Status(), max(0, c.Writer.Size())
 	d.State = "completed"

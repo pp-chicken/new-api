@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -210,17 +211,32 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var grounding geminiGroundingCounter
 	responseText := strings.Builder{}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	native := info.RelayFormat == types.RelayFormatGemini
+	split := bufio.ScanLines
+	if native {
+		split = nativeGeminiStreamSplit(resp)
+	}
+	helper.StreamScannerHandlerWithSplit(c, resp, info, split, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
 		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
 			sr.Stop(streamErr)
 			return
 		}
+		if native {
+			if detail := ojson.Get(data, "error"); detail.Type != ojson.Null {
+				streamErr = nativeGeminiResponseError(detail.Raw)
+				sr.Stop(streamErr)
+				return
+			}
+		}
 
 		if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
 			info.PerformanceBusinessRejection = true
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
+			if native {
+				info.StreamStatus.MarkCompleted()
+			}
 		}
 		info.ObserveResponseModel(ojson.Get(data, "modelVersion").Str)
 		for _, candidate := range geminiResponse.Candidates {
@@ -284,6 +300,21 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		patchGeminiZeroCompletionUsage(c, info, usage, responseText.String(), imageCount)
 	}
 
+	if native && !isGeminiDownstreamStop(c, info) {
+		if streamErr == nil {
+			switch {
+			case !info.StreamStatus.IsNormalEnd():
+				streamErr = fmt.Errorf("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary())
+			case info.SendResponseCount == 0:
+				streamErr = types.NewOpenAIError(errors.New("Gemini stream ended without a response"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
+			}
+		}
+		if streamErr != nil {
+			apiErr := types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
+			info.StreamStatus.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
+			return usage, apiErr
+		}
+	}
 	if streamErr != nil {
 		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}

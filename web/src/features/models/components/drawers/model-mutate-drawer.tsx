@@ -64,13 +64,20 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
+import { useDebounce } from '@/hooks/use-debounce'
 import {
   requireServerSuccess,
   createServerError,
   getServerErrorMessage,
 } from '@/lib/server-error-message'
 
-import { createModel, updateModel, getModel, getVendors } from '../../api'
+import {
+  createModel,
+  updateModel,
+  getCodexModelListing,
+  getModel,
+  getVendors,
+} from '../../api'
 import { getNameRuleOptions, ENDPOINT_TEMPLATES } from '../../constants'
 import { modelsQueryKeys, vendorsQueryKeys } from '../../lib'
 import {
@@ -141,6 +148,19 @@ export function ModelMutateDrawer(props: {
     enabled: props.open && isEditing,
   })
   const savedModel = modelQuery.data ?? currentRow
+  const modelName = form.watch('model_name')
+  const lookupName = useDebounce(modelName, 250)
+  const inheritsCodexListing =
+    form.watch('codex_listed') === undefined &&
+    form.watch('name_rule') === 0 &&
+    !!modelName
+  const lookupCodexListing = inheritsCodexListing && lookupName === modelName
+  const codexListing = useQuery({
+    queryKey: [...modelsQueryKeys.all, 'codex-listing', lookupName],
+    queryFn: async () =>
+      requireServerSuccess(await getCodexModelListing(lookupName)).data,
+    enabled: props.open && section === 'metadata' && lookupCodexListing,
+  })
 
   useEffect(() => {
     if (!props.open) return
@@ -189,6 +209,9 @@ export function ModelMutateDrawer(props: {
         )
       }
       const payload = transformFormDataToModelPayload(values)
+      if (currentRow?.id && !form.getFieldState('codex_listed').isDirty) {
+        delete payload.codex_listed
+      }
       const response = currentRow?.id
         ? await updateModel({ ...payload, id: currentRow.id })
         : await createModel(payload)
@@ -553,6 +576,50 @@ export function ModelMutateDrawer(props: {
                             <FormControl>
                               <Switch
                                 checked={field.value}
+                                onCheckedChange={field.onChange}
+                              />
+                            </FormControl>
+                          </FormItem>
+                        )}
+                      />
+
+                      <FormField
+                        control={form.control}
+                        name='codex_listed'
+                        render={({ field }) => (
+                          <FormItem className={sideDrawerSwitchItemClassName()}>
+                            <div className='flex flex-col gap-0.5'>
+                              <FormLabel className='text-base'>
+                                {t('Include in the Codex model list')}
+                              </FormLabel>
+                              <FormDescription>
+                                {t(
+                                  'List matching models in /v1/codex/models for tokens that can use them.'
+                                )}
+                              </FormDescription>
+                              {lookupCodexListing && codexListing.isError && (
+                                <Button
+                                  type='button'
+                                  variant='link'
+                                  size='sm'
+                                  onClick={() => void codexListing.refetch()}
+                                >
+                                  {t('Retry')}
+                                </Button>
+                              )}
+                            </div>
+                            <FormControl>
+                              <Switch
+                                checked={
+                                  field.value ??
+                                  (lookupCodexListing &&
+                                    codexListing.data === true)
+                                }
+                                disabled={
+                                  inheritsCodexListing &&
+                                  (lookupName !== modelName ||
+                                    !codexListing.isSuccess)
+                                }
                                 onCheckedChange={field.onChange}
                               />
                             </FormControl>

@@ -87,3 +87,51 @@ func TestServiceUpdateReloadsChangedBinaryAndRetries(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"bootout", "bootstrap", "bootout", "bootstrap"}, strings.Fields(string(log)))
 }
+
+func TestGeminiDefaultToken(t *testing.T) {
+	t.Setenv("CODEX_WS_PROXY_DEFAULT_TOKEN", "local-test")
+	p, err := newProxy("https://upstream.example/v1", false)
+	require.NoError(t, err)
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Seen-Authorization", r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler, err := p.withDefaultToken(next, defaultListen, "")
+	require.NoError(t, err)
+
+	for _, prefix := range []string{"/v1beta", "/v1/v1beta"} {
+		for _, tc := range []struct {
+			name, query, header, value string
+			host, peer, wantAuth       string
+			wantStatus                 int
+		}{
+			{name: "local default", wantAuth: "Bearer local-test", wantStatus: http.StatusNoContent},
+			{name: "caller authorization", header: "Authorization", value: "Bearer caller", wantAuth: "Bearer caller", wantStatus: http.StatusNoContent},
+			{name: "caller Gemini header", header: "X-Goog-Api-Key", value: "caller", wantStatus: http.StatusNoContent},
+			{name: "caller Gemini query", query: "?alt=sse&key=caller", wantStatus: http.StatusNoContent},
+			{name: "browser origin", header: "Origin", value: "https://client.example", wantStatus: http.StatusForbidden},
+			{name: "browser fetch metadata", header: "Sec-Fetch-Site", value: "same-site", wantStatus: http.StatusForbidden},
+			{name: "non-local peer", peer: "192.0.2.1:1234", wantStatus: http.StatusForbidden},
+			{name: "non-local host", host: "client.example", wantStatus: http.StatusForbidden},
+		} {
+			t.Run(prefix+"/"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost"+prefix+"/models/test:streamGenerateContent"+tc.query, nil)
+				req.RemoteAddr = "127.0.0.1:1234"
+				if tc.host != "" {
+					req.Host = tc.host
+				}
+				if tc.peer != "" {
+					req.RemoteAddr = tc.peer
+				}
+				if tc.header != "" {
+					req.Header.Set(tc.header, tc.value)
+				}
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, req)
+				require.Equal(t, tc.wantStatus, w.Code)
+				require.Equal(t, tc.wantAuth, w.Header().Get("Seen-Authorization"))
+			})
+		}
+	}
+}

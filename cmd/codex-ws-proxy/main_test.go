@@ -15,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/pkg/geminiws"
 	"github.com/QuantumNous/new-api/pkg/networktest"
+	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -788,4 +791,222 @@ func TestModelCatalogCacheContinuesAfterClientCancellation(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	assert.JSONEq(t, `{"models":[]}`, w.Body.String())
 	assert.EqualValues(t, 1, calls.Load())
+}
+
+func geminiTestGateway(t *testing.T, mount string, handler http.Handler) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var connections atomic.Int32
+	engine := gin.New()
+	engine.GET(mount+geminiws.Path, func(c *gin.Context) {
+		connections.Add(1)
+		assert.Empty(t, c.Request.URL.RawQuery)
+		controller.GeminiWebSocket(c, handler)
+	})
+	engine.NoRoute(func(c *gin.Context) { handler.ServeHTTP(c.Writer, c.Request) })
+	server := httptest.NewServer(engine)
+	t.Cleanup(server.Close)
+	return server, &connections
+}
+
+func TestForwardHTTPGeminiRoutes(t *testing.T) {
+	const stream = "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse"
+	for _, tc := range []struct {
+		name         string
+		basePath     string
+		method       string
+		clientURI    string
+		upstreamURI  string
+		googleAPIKey string
+	}{
+		{"native models", "/v1", http.MethodGet, "/v1beta/models?pageSize=2", "/v1beta/models?pageSize=2", "test-only"},
+		{"stream with v1 base", "/v1", http.MethodPost, "/v1" + stream, stream, "test-only"},
+		{"native stream on mounted gateway", "/gateway/v1", http.MethodPost, stream, stream, "test-only"},
+		{"v1 stream on mounted gateway", "/gateway/v1", http.MethodPost, "/v1" + stream, stream, "test-only"},
+		{"other Gemini action keeps HTTP", "/gateway/v1", http.MethodPost, "/v1beta/models/test:countTokens", "/gateway/v1beta/models/test:countTokens", ""},
+		{"openai models on mounted gateway", "/gateway/v1", http.MethodGet, "/v1/models", "/gateway/v1/models", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body string
+			if tc.method == http.MethodPost {
+				body = `{"contents":[{"parts":[{"text":"test"}]}]}`
+			}
+			upstream, connections := geminiTestGateway(t, strings.TrimSuffix(tc.basePath, "/v1"), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tc.method, r.Method)
+				assert.Equal(t, tc.upstreamURI, r.URL.RequestURI())
+				if tc.googleAPIKey != "" {
+					assert.Equal(t, "Bearer "+tc.googleAPIKey, r.Header.Get("Authorization"))
+				}
+				got, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				assert.Equal(t, body, string(got))
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			p, err := newProxy(upstream.URL+tc.basePath, false)
+			require.NoError(t, err)
+			p.cacheContext = t.Context()
+			req := httptest.NewRequest(tc.method, tc.clientURI, strings.NewReader(body))
+			if tc.googleAPIKey != "" {
+				req.Header.Set("X-Goog-Api-Key", tc.googleAPIKey)
+			}
+			resp := httptest.NewRecorder()
+			p.forwardHTTP(resp, req)
+			assert.Equal(t, http.StatusNoContent, resp.Code)
+			if tc.googleAPIKey != "" {
+				assert.EqualValues(t, 1, connections.Load())
+			} else {
+				assert.Zero(t, connections.Load())
+			}
+		})
+	}
+}
+
+func TestForwardHTTPGeminiQueryKeyAndRedirect(t *testing.T) {
+	const queryKey = "sample-query-credential"
+	var redirected atomic.Int32
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer destination.Close()
+
+	var upstreamCalls atomic.Int32
+	upstream, connections := geminiTestGateway(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		assert.Equal(t, "/v1beta/models?alt=json&pageSize=2", r.URL.RequestURI())
+		assert.Equal(t, "Bearer "+queryKey, r.Header.Get("Authorization"))
+		http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+	}))
+	p, err := newProxy(upstream.URL+"/v1", true)
+	require.NoError(t, err)
+	p.cacheContext = t.Context()
+	var logs bytes.Buffer
+	p.logger = log.New(&logs, "", 0)
+	req := httptest.NewRequest(http.MethodGet, "/v1beta/models?alt=json&key="+queryKey+"&pageSize=2", nil)
+	resp := httptest.NewRecorder()
+	p.forwardHTTP(resp, req)
+	assert.EqualValues(t, 1, connections.Load())
+	assert.EqualValues(t, 1, upstreamCalls.Load())
+	assert.Zero(t, redirected.Load())
+	assert.Equal(t, http.StatusBadGateway, resp.Code)
+	assert.Empty(t, resp.Header().Get("Location"))
+	assert.NotContains(t, logs.String(), queryKey)
+}
+
+func TestForwardHTTPGeminiFlushesStreamBeforeCompletion(t *testing.T) {
+	const firstEvent = "data: first\n\n"
+	release := make(chan struct{}, 1)
+	upstream, connections := geminiTestGateway(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		_, _ = io.WriteString(w, firstEvent)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case <-release:
+			_, _ = io.WriteString(w, "data: last\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	p, err := newProxy(upstream.URL+"/v1", false)
+	require.NoError(t, err)
+	p.cacheContext = t.Context()
+	local := httptest.NewServer(http.HandlerFunc(p.forwardHTTP))
+	defer local.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, local.URL+"/v1/v1beta/models/test:streamGenerateContent?alt=sse", nil)
+	require.NoError(t, err)
+	resp, err := local.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	first := make([]byte, len(firstEvent))
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+	require.Equal(t, firstEvent, string(first))
+	assert.EqualValues(t, 1, connections.Load())
+	release <- struct{}{}
+	last, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "data: last\n\n", string(last))
+}
+
+func TestGeminiWebSocketReuseAndCancel(t *testing.T) {
+	const firstEvent = "data: first\n\n"
+	canceled := make(chan struct{})
+	var requests atomic.Int32
+	upstream, connections := geminiTestGateway(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		token := r.Header.Get("Authorization")
+		if r.URL.Query().Get("hold") == "1" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, firstEvent)
+			assert.NoError(t, http.NewResponseController(w).Flush())
+			<-r.Context().Done()
+			close(canceled)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, "{\"identity\":%q}", token)
+	}))
+	p, err := newProxy(upstream.URL, false)
+	require.NoError(t, err)
+	p.cacheContext = t.Context()
+	local := httptest.NewServer(http.HandlerFunc(p.forwardHTTP))
+	defer local.Close()
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+
+	for _, tc := range []struct {
+		method, path, token string
+		connections         int
+	}{
+		{http.MethodGet, "/v1beta/models", "first", 1},
+		{http.MethodPost, "/v1/v1beta/models/test:generateContent", "first", 1},
+		{http.MethodPost, "/v1beta/models/test:generateContent", "second", 2},
+	} {
+		req, err := http.NewRequestWithContext(ctx, tc.method, local.URL+tc.path, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		resp, err := local.Client().Do(req)
+		require.NoError(t, err)
+		data, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		require.JSONEq(t, fmt.Sprintf("{\"identity\":%q}", "Bearer "+tc.token), string(data))
+		require.EqualValues(t, tc.connections, connections.Load())
+	}
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, local.URL+"/v1beta/models/test:streamGenerateContent?hold=1", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Goog-Api-Key", "second")
+	resp, err := local.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	first := make([]byte, len(firstEvent))
+	_, err = io.ReadFull(resp.Body, first)
+	require.NoError(t, err)
+	assert.Equal(t, firstEvent, string(first))
+	require.EqualValues(t, 2, connections.Load())
+	cancel()
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("Gemini 网关请求没有随本地请求取消")
+	}
+	require.EqualValues(t, 4, requests.Load())
+
+	req, err = http.NewRequestWithContext(ctx, http.MethodGet, local.URL+"/v1beta/models?key=second", nil)
+	require.NoError(t, err)
+	resp, err = local.Client().Do(req)
+	require.NoError(t, err)
+	data, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	assert.JSONEq(t, "{\"identity\":\"Bearer second\"}", string(data))
+	assert.EqualValues(t, 3, connections.Load())
+	assert.EqualValues(t, 5, requests.Load())
 }

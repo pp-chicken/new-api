@@ -57,6 +57,7 @@ export interface MonitoredBody {
   content: string
   total_bytes: number
   truncated: boolean
+  incomplete_reason?: string
 }
 
 export interface MonitoredRequest {

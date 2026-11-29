@@ -152,7 +152,7 @@ mkdir -p ~/.config/codex-ws-proxy
 ./build/codex-ws-proxy -install-service -default-token-file ~/.config/codex-ws-proxy/token
 ```
 
-代理在启动时读取令牌，plist 仅保存文件路径。轮换文件内容后重启代理。只有本机客户端访问回环地址的 `/v1/*` 且未发送 `Authorization` 头时才会补上默认令牌；显式凭据即使被上游拒绝，也不会改用默认令牌。带浏览器 Origin 或 Fetch Metadata 的请求不能借用默认令牌。配置默认令牌时仅允许回环监听，远程上游必须使用 HTTPS/WSS。
+代理在启动时读取令牌，plist 仅保存文件路径。轮换文件内容后重启代理。本机客户端访问回环地址的 `/v1/*` 或 Gemini 模型入口时，代理仅在客户端未提供凭据时补上默认令牌。OpenAI 接口识别 `Authorization`，Gemini 还识别 `x-goog-api-key` 和查询参数 `key`。默认令牌沿用回环来源和浏览器来源检查，远程上游必须使用 HTTPS/WSS。
 
 代理支持以下入口：
 
@@ -161,6 +161,18 @@ mkdir -p ~/.config/codex-ws-proxy
 - 其他 `/v1/*` 路由：按原 HTTP 方法和请求体转发到上游，例如 `/v1/models`、`/v1/responses/{id}`、`/v1/responses/{id}/cancel`、`/v1/responses/compact`。
 
 健康检查地址为 `GET /healthz`。
+
+### Antigravity CLI
+
+将 Gemini 基础地址指向本机代理后启动 CLI。已经使用 `http://127.0.0.1:28080/v1` 的配置也可以继续使用。
+
+```bash
+GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:28080 agy
+```
+
+模型列表、`generateContent` 和 `streamGenerateContent` 由本机代理通过 New API 的 `GET /v1beta/models/ws` 转发。部署时先更新 New API，再更新本机代理。入口反向代理需要允许此路径的 WebSocket Upgrade，已有的部署路径前缀会保留。
+
+Antigravity CLI 仍使用原来的 HTTP 请求和 Gemini JSON 或 SSE 响应。`/v1beta/models` 和 `/v1/v1beta/models` 都可用。代理优先复用同一令牌的空闲连接，每 10 秒发送 Ping。并发请求可分别建连。取消请求会关闭对应连接，断线后由下一次请求重新建连。令牌沿用 New API 签发的密钥，`?key=` 会转成握手的认证请求头。
 
 ## 构建
 

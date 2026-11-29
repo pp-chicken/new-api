@@ -127,6 +127,10 @@ async function renderList(
 ) {
   useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
   const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/option/') return { data: { success: true, data: [] } }
+    if (url === '/api/models/codex_listing') {
+      return { data: { success: true, data: false } }
+    }
     if (url === '/api/models/' || url === '/api/models/search') {
       return {
         data: {

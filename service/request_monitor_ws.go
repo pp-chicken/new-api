@@ -34,20 +34,18 @@ type MonitorWebSocket struct {
 	GatewayCloseCode int           `json:"gateway_close_code"`
 }
 
+// WithMonitorWSParent 让连接内的调用各自建立诊断记录，并关联到握手。
+func WithMonitorWSParent(ctx context.Context) context.Context {
+	parent, _ := ctx.Value(monitorContextKey{}).(*requestMonitorTrace)
+	ctx = context.WithValue(ctx, monitorParentKey{}, parent)
+	return context.WithValue(ctx, monitorContextKey{}, (*requestMonitorTrace)(nil))
+}
+
 // StartMonitorWSCall 将单次生成与长连接拆开，保留父连接供握手和消息统计关联。
 func StartMonitorWSCall(c *gin.Context) {
-	parent, _ := c.Request.Context().Value(monitorContextKey{}).(*requestMonitorTrace)
-	ctx := context.WithValue(c.Request.Context(), monitorParentKey{}, parent)
-	ctx = context.WithValue(ctx, monitorContextKey{}, (*requestMonitorTrace)(nil))
-	c.Request = c.Request.WithContext(ctx)
+	c.Request = c.Request.WithContext(WithMonitorWSParent(c.Request.Context()))
 	StartRequestMonitor(c)
 	trace, _ := c.Request.Context().Value(monitorContextKey{}).(*requestMonitorTrace)
-	trace.mu.Lock()
-	trace.data.Kind = "ws_request"
-	if parent != nil {
-		trace.data.ParentID = parent.data.ID
-	}
-	trace.mu.Unlock()
 	// 单次生成来自已在内存中的消息；在标准化替换 Body 前保存原始帧。
 	if c.Request.GetBody != nil {
 		if body, err := c.Request.GetBody(); err == nil {

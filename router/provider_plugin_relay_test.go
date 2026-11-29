@@ -26,6 +26,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/geminiws"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -38,6 +39,7 @@ import (
 	"github.com/MoeForge/moego/regexp"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -1124,6 +1126,223 @@ func respondWith(status int, contentType, body string) func(w http.ResponseWrite
 		w.WriteHeader(status)
 		_, _ = io.WriteString(w, body)
 	}
+}
+
+func TestAntigravityRouterRelay(t *testing.T) {
+	harness := newRelayHarness(t)
+	plugin, ok := jsplugin.DefaultRegistry.Get("antigravity-router")
+	require.True(t, ok)
+	require.NoError(t, jsplugin.ValidateV1Meta(plugin.Meta))
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", harness.userID).Update("group", "svip").Error)
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", harness.tokenID).Update("group", "svip").Error)
+	// 测试渠道使用虚构的分档 ID，允许定价表里缺少这些型号。
+	previousSelfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = previousSelfUse })
+
+	const neon, xhigh, low = "gemini-4-neon", "gemini-4-neon-xhigh", "gemini-4-neon-low"
+	const preview, lite = "gemini-3.1-flash-lite-preview", "gemini-3.1-flash-lite"
+	const split = `{"upstreamModels":[{"id":"gemini-4-neon-xhigh","levels":["low","medium","high"]},{"id":"gemini-4-neon-low","levels":["medium"]}]}`
+	const exactBase = `{"upstreamModels":[{"id":"gemini-4-neon"},{"id":"gemini-4-neon-low"}]}`
+	const hello = `{"role":"user","parts":[{"text":"你好"}]}`
+	const simple = `{"contents":[` + hello + `]}`
+	const dynamic = `"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":-1}}`
+	const highField = `"generationConfig":{"thinkingConfig":{"thinkingLevel":"XHIGH"}}`
+	const lowField = `"generation_config":{"thinking_config":{"thinking_level":"LoW"}}`
+	const mediumField = `"generationConfig":{"thinkingConfig":{"thinkingLevel":"MEDIUM"}}`
+	settings := func(to string) string {
+		return "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to " + to + ". No need to comment on this change.\n</USER_SETTINGS_CHANGE>"
+	}
+	message := func(text string) string {
+		encoded, err := common.Marshal(text)
+		require.NoError(t, err)
+		return `{"role":"user","parts":[{"text":` + string(encoded) + `}]}`
+	}
+	xhighRecord := settings("Gemini 4 Neon (XHigh)")
+	lowHistory := message(settings("Gemini 4 Neon (Low)"))
+	envelope := message("<USER_REQUEST>\n你好\n</USER_REQUEST>\n<ADDITIONAL_METADATA>时间</ADDITIONAL_METADATA>\n" + xhighRecord)
+	mainBody := "{\n  \"contents\":[" + lowHistory + "," + hello + "],\n  " + highField +
+		`,"systemInstruction":{"parts":[{"text":"保留此系统指令"}]},"tools":[{"functionDeclarations":[{"name":"lookup","parameters":{"type":"OBJECT","properties":{}}}]}]}` + "\n"
+	titleBody := `{"contents":[` + envelope + `,` + hello + `],` + dynamic +
+		`,"systemInstruction":{"parts":[{"text":"Generate a short conversation title"}],"role":"user"}}` + "\n"
+	const reply = `{"candidates":[{"content":{"role":"model","parts":[{"text":"收到"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}`
+	const streamed = "data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":"收到"}]}}]}` + "\n\n" +
+		"data: " + `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}` + "\n\n"
+	const blocked = `{"error":{"code":"blocked_by_antigravity_coding_filter","message":"request blocked because it matches a configured non-Antigravity coding software keyword","type":"invalid_request_error"}}`
+	for _, tc := range []struct {
+		name, model, body, config, want, wantErr string
+		stream, denied                           bool
+	}{
+		{name: "主对话按正文档位流式转发", model: neon, body: mainBody, config: split, want: xhigh, stream: true},
+		{name: "标题保留动态预算并忽略其他型号的历史", model: preview, body: titleBody, want: lite, stream: true},
+		{name: "同一入口切到专用低档", model: neon, body: `{"contents":[` + envelope + `],` + lowField + `}`, config: split, want: low},
+		{name: "单个上游支持多个档位", model: neon, body: `{"contents":[` + hello + `],` + lowField + `}`, want: xhigh},
+		{name: "完整型号优先于正文", model: xhigh, body: `{"contents":[` + hello + `],` + lowField + `}`, config: split, want: xhigh},
+		{name: "采用最近一次顶层设置的目标", model: neon, body: `{"contents":[` + lowHistory + `,` + envelope + `]}`, config: split, want: xhigh},
+		{name: "新设置切到其他型号时不使用旧设置", model: neon, body: `{"contents":[` + lowHistory + `,` + message(settings("Gemini 4 Carbon (High)")) + `]}`, config: split, wantErr: "匹配到多个上游模型"},
+		{name: "正文引用和系统指令不参与选模", model: neon, body: `{"contents":[` + message("<USER_REQUEST>\n"+xhighRecord+"\n</USER_REQUEST>") + `,` +
+			message("请分析此记录：\n"+xhighRecord) + `],"systemInstruction":` + lowHistory + `}`, config: split, wantErr: "匹配到多个上游模型"},
+		{name: "动态预算不能消除歧义", model: neon, body: `{"contents":[` + hello + `],` + dynamic + `}`, config: split, wantErr: "匹配到多个上游模型"},
+		{name: "两个目标都支持中档", model: neon, body: `{"contents":[` + hello + `],` + mediumField + `}`, config: split, wantErr: "匹配到多个上游模型"},
+		{name: "无档位优先同名", model: neon, body: simple, config: exactBase, want: neon},
+		{name: "Claude 唯一候选", model: "claude-opus-4-6", body: simple, want: "claude-opus-4-6-thinking"},
+		{name: "GPT OSS 档位", model: "gpt-oss-120b", body: `{"contents":[` + hello + `],` + mediumField + `}`, want: "gpt-oss-120b-medium"},
+		{name: "保留分层版本", model: "gemini-3.8-flash-tiered", body: simple, want: "gemini-3.8-flash-tiered"},
+		{name: "未声明的预览别名", model: "gemini-3.1-flash-image-preview", body: simple, wantErr: "上游清单中没有型号"},
+		{name: "渠道清单覆盖默认目录", model: lite, body: simple, config: split, wantErr: "上游清单中没有型号"},
+		{name: "同系列不支持所需档位", model: "gemini-4-carbon", body: mainBody, wantErr: "没有支持该档位的模型"},
+		{name: "保留上游拒绝", model: neon, body: mainBody, want: xhigh, stream: true, denied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := harness.pluginChannel(plugin.Meta.Key, "test-cpa-key")
+			channel.Group = "svip"
+			channel.Models = strings.Join(plugin.Meta.Models, ",") + ",gemini-3.1-flash-image-preview"
+			config, err := plugin.ValidateChannelConfig(json.RawMessage(tc.config))
+			require.NoError(t, err)
+			channel.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: config})
+			harness.install(t, channel)
+			harness.upstream.reset()
+			action := ":generateContent"
+			harness.upstream.respond = respondWith(http.StatusOK, "application/json", reply)
+			if tc.stream {
+				action = ":streamGenerateContent"
+				harness.upstream.respond = respondWith(http.StatusOK, "text/event-stream", streamed)
+			}
+			if tc.denied {
+				harness.upstream.respond = respondWith(http.StatusForbidden, "application/json", blocked)
+			}
+			result := harness.post(t, "/v1beta/models/"+tc.model+action, tc.body)
+			sent := harness.upstream.captured()
+			if tc.wantErr != "" {
+				assert.GreaterOrEqual(t, result.status, http.StatusBadRequest)
+				assert.Contains(t, result.body, tc.wantErr)
+				assert.Empty(t, sent)
+				return
+			}
+			require.NotEmpty(t, sent, result.body)
+			if tc.stream {
+				action += "?alt=sse"
+			}
+			for _, req := range sent {
+				assert.Equal(t, "/v1beta/models/"+tc.want+action, req.URL)
+				assert.Equal(t, http.MethodPost, req.Method)
+				assert.Equal(t, "Bearer test-cpa-key", req.Header.Get("Authorization"))
+				assert.Equal(t, tc.body, req.Body)
+			}
+			if tc.denied {
+				assert.Equal(t, http.StatusForbidden, result.status)
+				assert.Equal(t, "blocked_by_antigravity_coding_filter", gjson.Get(result.body, "error.code").String())
+				assert.Contains(t, result.body, "configured non-Antigravity coding software keyword")
+				return
+			}
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.Len(t, sent, 1)
+			assert.Equal(t, channel.Id, result.log.ChannelId)
+			assert.Contains(t, result.body, `"text":"收到"`)
+			assert.Contains(t, result.body, `"finishReason":"STOP"`)
+			if tc.stream {
+				assert.Contains(t, result.header.Get("Content-Type"), "text/event-stream")
+				assert.Equal(t, 2, strings.Count(result.body, "data: "))
+			}
+		})
+	}
+
+	t.Run("WebSocket沿用Antigravity路由与鉴权", func(t *testing.T) {
+		channel := harness.pluginChannel(plugin.Meta.Key, "test-cpa-key")
+		channel.Group = "svip"
+		channel.Models = neon
+		pluginConfig, err := plugin.ValidateChannelConfig(json.RawMessage(split))
+		require.NoError(t, err)
+		channel.SetOtherSettings(dto.ChannelOtherSettings{PluginConfig: pluginConfig})
+		harness.install(t, channel)
+		harness.upstream.reset()
+		harness.upstream.respond = respondWith(http.StatusOK, "text/event-stream", streamed)
+		endpoint := "ws" + strings.TrimPrefix(harness.gateway.URL, "http") + geminiws.Path
+		dialer := websocket.Dialer{Subprotocols: []string{geminiws.Subprotocol}, HandshakeTimeout: 5 * time.Second}
+		for _, tc := range []struct {
+			header http.Header
+			status int
+		}{
+			{nil, http.StatusUnauthorized},
+			{http.Header{"Authorization": {"Bearer " + relayTestToken}, "Origin": {"https://another.example"}}, http.StatusForbidden},
+		} {
+			conn, response, err := dialer.DialContext(t.Context(), endpoint, tc.header)
+			require.Error(t, err)
+			require.Nil(t, conn)
+			require.NotNil(t, response)
+			assert.Equal(t, tc.status, response.StatusCode)
+			_ = response.Body.Close()
+		}
+		conn, response, err := dialer.DialContext(t.Context(), endpoint, http.Header{"Authorization": {"Bearer " + relayTestToken}})
+		require.NoError(t, err)
+		defer func() {
+			_ = conn.Close()
+			harness.waitIdle(t)
+		}()
+		_ = response.Body.Close()
+		require.Equal(t, geminiws.Subprotocol, conn.Subprotocol())
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+		streamPath := geminiws.ModelsPath + "/" + neon + ":streamGenerateContent"
+		metadata, err := common.Marshal(geminiws.Request{
+			Method: http.MethodPost, Path: streamPath, Query: "alt=sse", ContentType: "application/json",
+		})
+		require.NoError(t, err)
+		call := func() (geminiws.Response, string) {
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage, metadata))
+			require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte(mainBody)))
+			kind, data, err := conn.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, websocket.TextMessage, kind)
+			var head geminiws.Response
+			require.NoError(t, common.Unmarshal(data, &head))
+			var body strings.Builder
+			for {
+				kind, data, err = conn.ReadMessage()
+				require.NoError(t, err)
+				if kind == websocket.TextMessage {
+					require.Equal(t, geminiws.End, string(data))
+					return head, body.String()
+				}
+				require.Equal(t, websocket.BinaryMessage, kind)
+				body.Write(data)
+			}
+		}
+		var token model.Token
+		require.NoError(t, model.DB.First(&token, harness.tokenID).Error)
+		usedBefore := token.UsedQuota
+		head, body := call()
+		require.Equal(t, http.StatusOK, head.Status, body)
+		assert.Equal(t, "text/event-stream", head.Header.Get("Content-Type"))
+		assert.Equal(t, streamed, body)
+		sent := harness.upstream.captured()
+		require.Len(t, sent, 1)
+		assert.Equal(t, geminiws.ModelsPath+"/"+xhigh+":streamGenerateContent?alt=sse", sent[0].URL)
+		assert.Equal(t, mainBody, sent[0].Body)
+		assert.Equal(t, "Bearer test-cpa-key", sent[0].Header.Get("Authorization"))
+		require.NoError(t, model.DB.First(&token, harness.tokenID).Error)
+		assert.Greater(t, token.UsedQuota, usedBefore)
+		var monitored service.MonitoredRequest
+		for _, row := range service.RequestMonitorSnapshots() {
+			if row.Kind == "ws_request" && row.Path == streamPath {
+				monitored = row
+				break
+			}
+		}
+		require.NotEmpty(t, monitored.ParentID)
+		assert.Equal(t, "completed", monitored.StreamOutcome)
+
+		// 连接已经完成升级，停用令牌仍会阻止下一次调用进入渠道。
+		require.NoError(t, model.DB.Model(&token).Update("status", common.TokenStatusDisabled).Error)
+		head, body = call()
+		assert.Equal(t, http.StatusUnauthorized, head.Status, body)
+		assert.Len(t, harness.upstream.captured(), 1)
+		metadata, err = common.Marshal(geminiws.Request{Method: http.MethodGet, Path: geminiws.ModelsPath, Query: "key=other-identity"})
+		require.NoError(t, err)
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, metadata))
+		_, _, err = conn.ReadMessage()
+		require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "%v", err)
+	})
 }
 
 func TestPluginConverterMapsVendorErrors(t *testing.T) {

@@ -42,6 +42,8 @@ type proxy struct {
 	modelsMu     sync.Mutex
 	models       map[[32]byte]*modelCatalogCache
 	cacheContext context.Context
+	geminiMu     sync.Mutex
+	geminiIdle   *geminiSocket
 }
 
 func main() {
@@ -154,7 +156,7 @@ func newProxy(target string, verbose bool) (*proxy, error) {
 
 func (p *proxy) health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = io.WriteString(w, `{"status":"ok","transport":"websocket","routes":"/v1/*"}`)
+	_, _ = io.WriteString(w, `{"status":"ok","transport":"websocket","routes":"/v1/*, /v1beta/models"}`)
 }
 
 func (p *proxy) responses(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +300,10 @@ func (p *proxy) httpToWebSocket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *proxy) forwardHTTP(w http.ResponseWriter, r *http.Request) {
+	if modelsPath := geminiModelsPath(r.URL.Path); modelsPath != "" {
+		p.forwardGemini(w, r, modelsPath)
+		return
+	}
 	target := *p.baseURL
 	target.Path = strings.TrimSuffix(p.baseURL.Path, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
 	target.RawQuery = r.URL.RawQuery

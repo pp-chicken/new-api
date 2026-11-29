@@ -255,6 +255,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if relayFormat == types.RelayFormatGemini && relayInfo.SendResponseCount > 0 && decision.Action == "retry" {
+			// 客户端已拿到本次生成的内容，重试会把另一份回答拼进同一个流。
+			decision = service.PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
@@ -284,7 +288,9 @@ func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *t
 		return
 	}
 	_ = helper.ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
-	helper.Done(c)
+	if format != types.RelayFormatGemini {
+		helper.Done(c)
+	}
 }
 
 // CountClaudeTokens implements Anthropic's token-counting utility endpoint.

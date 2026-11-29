@@ -80,6 +80,7 @@ describe('model pricing entry', () => {
     const channelModel = { ...model, id: 0, model_name: 'channel-only' }
     let storedPrice = 1.5
     const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/option/') return { data: { success: true, data: [] } }
       if (url === '/api/option/model_pricing') {
         return {
           data: {
@@ -158,6 +159,7 @@ describe('model pricing entry', () => {
     )
     vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === '/api/models/7') return detail
+      if (url === '/api/option/') return { data: { success: true, data: [] } }
       if (url === '/api/option/model_pricing') {
         return {
           data: {
@@ -245,6 +247,7 @@ describe('model pricing entry', () => {
       if (url === '/api/models/7') {
         return { data: { success: true, data: matchedModel } }
       }
+      if (url === '/api/option/') return { data: { success: true, data: [] } }
       if (url === '/api/option/model_pricing') {
         return {
           data: {
@@ -293,6 +296,61 @@ describe('model pricing entry', () => {
 })
 
 describe('metadata editing', () => {
+  it.each([
+    { name: 'gpt-5.5', id: 0, initial: true },
+    { name: 'custom-text', id: 7, initial: false },
+  ])(
+    'shows the effective Codex listing for $name and saves the opposite choice',
+    async ({ name, id, initial }) => {
+      const row = { ...model, model_name: name, id }
+      vi.spyOn(api, 'get').mockImplementation(async (url) => {
+        if (url === '/api/models/codex_listing') {
+          return { data: { success: true, data: initial } }
+        }
+        if (url === '/api/models/7') {
+          return { data: { success: true, data: row } }
+        }
+        return { data: { success: true, data: { items: [] } } }
+      })
+      const save = vi
+        .spyOn(api, id ? 'put' : 'post')
+        .mockResolvedValue({ data: { success: true } })
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      render(
+        <QueryClientProvider client={client}>
+          <ModelMutateDrawer open currentRow={row} onOpenChange={() => {}} />
+        </QueryClientProvider>
+      )
+      const toggle = await screen.findByRole('switch', {
+        name: 'Include in the Codex model list',
+      })
+      await waitFor(() => {
+        expect(screen.getByLabelText('Model Name *')).toHaveValue(name)
+        expect(toggle).toBeEnabled()
+        expect(toggle).not.toHaveAttribute('aria-disabled', 'true')
+        expect(toggle).toHaveAttribute('aria-checked', String(initial))
+      })
+      const user = userEvent.setup()
+      toggle.focus()
+      await user.keyboard(' ')
+      expect(toggle).toHaveAttribute('aria-checked', String(!initial))
+      await user.click(screen.getByRole('button', { name: 'Save metadata' }))
+      await waitFor(() =>
+        expect(save).toHaveBeenCalledWith(
+          '/api/models/',
+          expect.objectContaining({
+            model_name: name,
+            codex_listed: !initial,
+          }),
+          expect.anything()
+        )
+      )
+      client.clear()
+    }
+  )
+
   it.each([
     {
       name: 'business rejection',

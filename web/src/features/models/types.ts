@@ -49,6 +49,7 @@ export interface Model {
   supported_endpoints?: string[]
   status: number
   sync_official: number
+  codex_listed?: boolean
   created_time: number
   updated_time: number
   name_rule: number
@@ -291,6 +292,7 @@ export const modelFormSchema = z.object({
   name_rule: z.number().min(0).max(3).default(0),
   status: z.boolean().default(true),
   sync_official: z.boolean().default(true),
+  codex_listed: z.boolean().optional(),
 })
 
 export type ModelFormValues = z.infer<typeof modelFormSchema>
