@@ -8,7 +8,7 @@ DEV_POSTGRES_DB = new-api
 DEV_POSTGRES_USER = root
 DEV_SQLITE_PATH ?= one-api.db
 
-.PHONY: all build-web build-all-web start-api dev dev-api dev-api-rebuild dev-web reset-setup test
+.PHONY: all build-web build-all-web start-api dev dev-api dev-api-rebuild dev-web reset-setup test publish-icloud
 
 all: build-all-web start-api
 
@@ -18,6 +18,10 @@ build-web:
 	@cd $(WEB_DIR) && DISABLE_ESLINT_PLUGIN='true' VITE_REACT_APP_VERSION=$$(cat ../VERSION) bun run build
 
 build-all-web: build-web
+
+# 在本机 Mac 发布当前工作区，并输出 image-loader 的更新链接。
+publish-icloud:
+	@python3 -u bin/publish-icloud.py
 
 start-api:
 	@echo "Starting api dev server..."

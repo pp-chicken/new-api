@@ -7,6 +7,12 @@ Makefile
 docs
 .eslintcache
 .gocache
+/.env
+/.idea
+/.openidea
+/build
+/logs
+/data
 /web/node_modules
 /web/dist
 !THIRD-PARTY-LICENSES.md
