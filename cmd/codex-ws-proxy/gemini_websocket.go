@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -258,12 +259,19 @@ func (p *proxy) forwardGeminiWebSocket(w http.ResponseWriter, r *http.Request, t
 		return
 	}
 	copyHeaders(w.Header(), head.Header)
+	mediaType, _, _ := mime.ParseMediaType(head.Header.Get("Content-Type"))
+	streaming := mediaType == "text/event-stream"
+	encoding := head.Header.Get("Content-Encoding")
+	filterComments := streaming && (encoding == "" || strings.EqualFold(encoding, "identity"))
+	if filterComments {
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(head.Status)
-	streaming := strings.HasPrefix(head.Header.Get("Content-Type"), "text/event-stream")
 	output := http.NewResponseController(w)
 	if streaming && output.Flush() != nil {
 		return
 	}
+	var sseFilter geminiSSEFilter
 	for {
 		select {
 		case <-r.Context().Done():
@@ -278,7 +286,14 @@ func (p *proxy) forwardGeminiWebSocket(w http.ResponseWriter, r *http.Request, t
 				p.geminiWSError(w, r, true)
 				return
 			}
-			if _, err := w.Write(frame.data); err != nil {
+			data := frame.data
+			if filterComments {
+				data = sseFilter.stripComments(data)
+				if len(data) == 0 {
+					continue
+				}
+			}
+			if _, err := w.Write(data); err != nil {
 				return
 			}
 			if streaming && output.Flush() != nil {
@@ -286,6 +301,59 @@ func (p *proxy) forwardGeminiWebSocket(w http.ResponseWriter, r *http.Request, t
 			}
 		}
 	}
+}
+
+type geminiSSEFilter struct {
+	bomBytes int
+	inLine   bool
+	comment  bool
+	hasField bool
+	afterCR  bool
+}
+
+// stripComments 原地过滤注释及空事件，跨帧保留行状态，正文无需等待完整事件。
+func (f *geminiSSEFilter) stripComments(data []byte) []byte {
+	const bom = "\xef\xbb\xbf"
+	output := data[:0]
+	for _, b := range data {
+		if f.bomBytes < len(bom) {
+			if b == bom[f.bomBytes] {
+				f.bomBytes++
+				output = append(output, b)
+				continue
+			}
+			if f.bomBytes > 0 {
+				f.inLine, f.hasField = true, true
+			}
+			f.bomBytes = len(bom)
+		}
+		if f.afterCR {
+			f.afterCR = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if b == '\r' || b == '\n' {
+			// 统一为 LF，避免去掉注释后相邻的 CR 和 LF 被合并成一个换行。
+			if !f.comment && f.hasField {
+				output = append(output, '\n')
+			}
+			if !f.inLine {
+				f.hasField = false
+			}
+			f.inLine, f.comment = false, false
+			f.afterCR = b == '\r'
+			continue
+		}
+		if !f.inLine {
+			f.inLine, f.comment = true, b == ':'
+			f.hasField = f.hasField || !f.comment
+		}
+		if !f.comment {
+			output = append(output, b)
+		}
+	}
+	return output
 }
 
 func (p *proxy) geminiWSError(w http.ResponseWriter, r *http.Request, started bool) {

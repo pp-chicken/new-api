@@ -893,18 +893,30 @@ func TestForwardHTTPGeminiQueryKeyAndRedirect(t *testing.T) {
 }
 
 func TestForwardHTTPGeminiFlushesStreamBeforeCompletion(t *testing.T) {
-	const firstEvent = "data: first\n\n"
+	const firstEvent = "\uFEFFid: 1\nevent: message\ndata: {\"text\":\": PING\"}\ndata: second line\n\n"
+	const lastChunk = ": PING\n\ndata: last\n\n: PING\n\n"
+	firstChunks := []string{
+		"\xef", "\xbb\xbf: PI", "NG\r", "\n\r", "\n",
+		"id: 1\revent: message\nda", "ta: {\"text\":\": PING\"}\r",
+		": comment inside event\r\n", "data: second line\r", "\n\r", "\n",
+	}
 	release := make(chan struct{}, 1)
 	upstream, connections := geminiTestGateway(t, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		_, _ = io.WriteString(w, firstEvent)
+		w.Header().Set("Content-Length", fmt.Sprint(len(strings.Join(firstChunks, ""))+len(lastChunk)))
+		for _, chunk := range firstChunks {
+			if _, err := io.WriteString(w, chunk); err != nil {
+				t.Error(err)
+				return
+			}
+		}
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			t.Error(err)
 			return
 		}
 		select {
 		case <-release:
-			_, _ = io.WriteString(w, "data: last\n\n")
+			_, _ = io.WriteString(w, lastChunk)
 		case <-r.Context().Done():
 		}
 	}))
@@ -922,6 +934,7 @@ func TestForwardHTTPGeminiFlushesStreamBeforeCompletion(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, -1, resp.ContentLength)
 	first := make([]byte, len(firstEvent))
 	_, err = io.ReadFull(resp.Body, first)
 	require.NoError(t, err)
