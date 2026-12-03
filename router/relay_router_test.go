@@ -476,7 +476,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 				return
 			}
 			// The relay looks for a Gemini channel serving the model; there is none.
-			assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+			assert.Equal(t, http.StatusNotFound, recorder.Code)
 			assert.Contains(t, recorder.Body.String(), `"code":"model_not_found"`)
 		})
 	}
@@ -534,7 +534,7 @@ func TestGeminiRequestMonitorOnChannelSelectionFailure(t *testing.T) {
 			defer response.Body.Close()
 			responseBody, err := io.ReadAll(response.Body)
 			require.NoError(t, err)
-			require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+			require.Equal(t, http.StatusNotFound, response.StatusCode)
 			require.Contains(t, string(responseBody), `"code":"model_not_found"`)
 
 			detail, ok := service.RequestMonitorDetail(response.Header.Get(common.RequestIdKey))

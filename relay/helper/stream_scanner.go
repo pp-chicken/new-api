@@ -117,14 +117,37 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
-	StreamScannerHandlerWithSplit(c, resp, info, bufio.ScanLines, dataHandler)
+// StreamScannerOption customizes StreamScannerHandler behavior.
+type StreamScannerOption func(*streamScannerConfig)
+
+type streamScannerConfig struct {
+	isFirstResponse func(data string) bool
+}
+
+// WithFirstResponsePredicate delays info.SetFirstResponseTime until a
+// non-[DONE] SSE data frame satisfies pred. A nil predicate preserves the
+// default behavior of recording the first non-[DONE] data frame.
+func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption {
+	return func(cfg *streamScannerConfig) {
+		cfg.isFirstResponse = pred
+	}
+}
+
+func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
+	StreamScannerHandlerWithSplit(c, resp, info, bufio.ScanLines, dataHandler, opts...)
 }
 
 // StreamScannerHandlerWithSplit 允许适配器将上游响应拆成 SSE 行，并沿用相同的大小限制、超时和取消处理。
-func StreamScannerHandlerWithSplit(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, split bufio.SplitFunc, dataHandler func(data string, sr *StreamResult)) {
+func StreamScannerHandlerWithSplit(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, split bufio.SplitFunc, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
 	if resp == nil || dataHandler == nil {
 		return
+	}
+
+	var cfg streamScannerConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 
 	// Finish the request keepalive before changing headers. The scanner owns
@@ -311,7 +334,9 @@ func StreamScannerHandlerWithSplit(c *gin.Context, resp *http.Response, info *re
 				continue
 			}
 			if data != "[DONE]" {
-				info.SetFirstResponseTime()
+				if info.IsFirstResponsePending() && (cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
+					info.SetFirstResponseTime()
+				}
 				info.ReceivedResponseCount++
 
 				select {

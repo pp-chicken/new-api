@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/pluginkit"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/gin-gonic/gin"
 )
@@ -238,11 +239,11 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 		if eventName == "" {
 			eventName = "message"
 		}
-		event := map[string]any{"event": eventName, "id": lastID, "data": strings.Join(data, "\n")}
+		event := pluginkit.SubmitEvent{Event: eventName, ID: lastID, Data: strings.Join(data, "\n")}
 		if a.diagnostics != nil {
 			a.diagnostics.ResponseKind = "last_sse_event"
-			a.diagnostics.ResponseBody = a.diagnosticBody(event["data"].(string))
-			a.captureTaskFailure(event["data"].(string))
+			a.diagnostics.ResponseBody = a.diagnosticBody(event.Data)
+			a.captureTaskFailure(event.Data)
 		}
 		events++
 		pendingDataLines = 0
@@ -252,45 +253,23 @@ func (a *TaskAdaptor) readSubmitEvents(parent context.Context, resp *http.Respon
 			lastEvent = eventName
 		}
 		stage = "plugin_hook"
-		value, err := a.plugin.Engine.Call(ctx, hook, driverContext, event, state)
+		result, err := a.plugin.CallSubmitEvent(ctx, hook, driverContext, event, state)
 		if err != nil {
+			var resultErr *pluginkit.ResultError
+			switch {
+			case errors.Is(err, pluginkit.ErrSubmitDeltaFields), errors.Is(err, pluginkit.ErrSubmitControlStateSize):
+				stage = "accumulation"
+			case errors.As(err, &resultErr):
+				stage = "hook_result"
+			}
 			readErr = err
 			break
 		}
 		stage = "hook_result"
-		result, ok := value.(map[string]any)
-		if !ok {
-			readErr = fmt.Errorf("%s must return an object", hook)
-			break
-		}
-		nextState, hasState := result["state"]
-		done, hasDone := result["done"].(bool)
-		if !hasState || !hasDone {
-			readErr = fmt.Errorf("%s must return state and a boolean done", hook)
-			break
-		}
-		encoded, err := common.Marshal(nextState)
-		if err != nil {
-			readErr = fmt.Errorf("invalid submit stream state: %w", err)
-			break
-		}
-		if len(encoded) > maxTaskPluginPersistedJSONBytes {
-			readErr = fmt.Errorf("task submit stream state exceeds size limit")
-			break
-		}
+		nextState, encoded, done := result.State, result.StateJSON, result.Done
 		if accumulated != nil {
 			stage = "accumulation"
-			if len(result) != 3 {
-				readErr = fmt.Errorf("parseSubmitEventDelta must return only changes, state and done")
-				break
-			}
-			// Control state is separate from the full result and is the only
-			// snapshot passed back to JS on the next event.
-			if len(encoded) > 64<<10 {
-				readErr = fmt.Errorf("task submit stream control state exceeds size limit")
-				break
-			}
-			if err = accumulated.Apply(ctx, result["changes"]); err != nil {
+			if err = accumulated.Apply(ctx, result.Changes); err != nil {
 				readErr = fmt.Errorf("invalid submit stream changes: %w", err)
 				accumulated, state = nil, nil
 				break
