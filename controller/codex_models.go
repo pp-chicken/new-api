@@ -66,6 +66,17 @@ var loadCodexModelCatalog = sync.OnceValues(func() ([]codexCatalogEntry, error) 
 		}
 		entries = append(entries, codexCatalogEntry{slug: slug, data: data})
 	}
+	// 上游快照尚未收录时，使用保守的自定义配置，避免声明未经确认的能力。
+	const astra = "gpt-6.3-astra"
+	if !slices.ContainsFunc(entries, func(entry codexCatalogEntry) bool { return entry.slug == astra }) {
+		fields := customCodexModel(astra, "适用于复杂编程、视觉设计、研究和专业工作的推理模型。")
+		fields["display_name"] = "GPT-6.3-Astra"
+		data, err := common.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, codexCatalogEntry{slug: astra, data: data})
+	}
 	return entries, nil
 })
 

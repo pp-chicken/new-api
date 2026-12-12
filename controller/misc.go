@@ -217,6 +217,12 @@ func GetHomePageContent(c *gin.Context) {
 	serveRevalidatedJSON(c, homePageContent)
 }
 
+func PublicEmailPaused(c *gin.Context) {
+	common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Please try again later."), gin.H{
+		"code": "PUBLIC_EMAIL_PAUSED",
+	})
+}
+
 func SendEmailVerification(c *gin.Context) {
 	email, err := service.ValidateAccountEmail(c.Query("email"))
 	if err != nil {
