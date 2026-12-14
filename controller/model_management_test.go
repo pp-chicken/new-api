@@ -144,6 +144,14 @@ func TestCodexCatalogModelConfiguration(t *testing.T) {
 				for _, item := range result.Models {
 					name := item["slug"].(string)
 					names = append(names, name)
+					if name == "gpt-6.3-astra" {
+						assert.Equal(t, "low", item["default_reasoning_level"])
+						var efforts []any
+						for _, level := range item["supported_reasoning_levels"].([]any) {
+							efforts = append(efforts, level.(map[string]any)["effort"])
+						}
+						assert.Equal(t, []any{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}, efforts)
+					}
 					if name == "custom-text" {
 						assert.Equal(t, name, item["display_name"])
 						assert.Equal(t, "list", item["visibility"])
@@ -190,6 +198,10 @@ func TestCodexCatalogModelConfiguration(t *testing.T) {
 			assert.Equal(t, []string{"gpt-5.5", "custom-other", "custom-text"}, list(nil))
 			save(UpdateModelMeta, http.MethodPut, map[string]any{"id": exact.Id, "model_name": "custom-other", "codex_listed": false})
 			assert.Equal(t, []string{"gpt-5.5", "custom-text"}, list(nil))
+
+			astra := model.Ability{Group: "default", Model: "gpt-6.3-astra", ChannelId: 1, Enabled: true}
+			require.NoError(t, db.Create(&astra).Error)
+			assert.Equal(t, []string{astra.Model}, list(map[string]bool{astra.Model: true}))
 			operation_setting.SelfUseModeEnabled = false
 			assert.NotContains(t, list(nil), "custom-text")
 		})

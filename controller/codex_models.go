@@ -16,7 +16,7 @@ import (
 )
 
 // 目录来自 OpenAI Codex（Apache-2.0），保留原始模型能力与指令。
-// 来源：openai/codex@29091c7234b0e58d4e5474841dd69474d6116ce0
+// 来源：openai/codex@219674a394f68f29af6b2a10225c5bd176c9b74c
 // 文件：codex-rs/models-manager/models.json；许可见 THIRD-PARTY-LICENSES.md。
 // 更新时应替换整个快照并运行模型目录测试，不能只按模型名称猜测能力。
 //
@@ -65,17 +65,6 @@ var loadCodexModelCatalog = sync.OnceValues(func() ([]codexCatalogEntry, error) 
 			return nil, err
 		}
 		entries = append(entries, codexCatalogEntry{slug: slug, data: data})
-	}
-	// 上游快照尚未收录时，使用保守的自定义配置，避免声明未经确认的能力。
-	const astra = "gpt-6.3-astra"
-	if !slices.ContainsFunc(entries, func(entry codexCatalogEntry) bool { return entry.slug == astra }) {
-		fields := customCodexModel(astra, "适用于复杂编程、视觉设计、研究和专业工作的推理模型。")
-		fields["display_name"] = "GPT-6.3-Astra"
-		data, err := common.Marshal(fields)
-		if err != nil {
-			return nil, err
-		}
-		entries = append(entries, codexCatalogEntry{slug: astra, data: data})
 	}
 	return entries, nil
 })

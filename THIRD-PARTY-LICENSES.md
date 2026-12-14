@@ -173,7 +173,7 @@ Transitive dependencies should be audited before a final external release.
 ## Codex 模型目录数据
 
 `controller/codex_models.json` 原样收录 OpenAI Codex 的 `codex-rs/models-manager/models.json`，
-来源版本为 `29091c7234b0e58d4e5474841dd69474d6116ce0`（Apache-2.0）。
+来源版本为 `219674a394f68f29af6b2a10225c5bd176c9b74c`（Apache-2.0）。
 运行时补充旧版客户端的 `base_instructions` 字段，并关闭专用传输能力标志；源快照保持原样。
 
 上游版权声明：OpenAI Codex，Copyright 2025 OpenAI。
