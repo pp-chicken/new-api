@@ -204,6 +204,8 @@ curl --fail-with-body http://localhost:3000/v1/responses \
 
 ## 部署与运维
 
+迁移本仓库的定制分支时，请先阅读[云端迁移与发布指南](./CLOUD_MIGRATION_CN.md)。在云端按提交构建和回滚，禁止使用 iCloud 更新镜像。
+
 ### Docker Compose
 
 仓库的 [Compose 配置](./docker-compose.yml) 默认启动 **New API + PostgreSQL + Redis**，并提供 MySQL 和独立 ClickHouse 日志库的配置示例。
