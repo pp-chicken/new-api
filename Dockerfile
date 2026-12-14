@@ -9,7 +9,7 @@ ARG VERSION
 RUN build_version="${VERSION:-$(tr -d '[:space:]' < /build/VERSION)}" && \
     DISABLE_ESLINT_PLUGIN='true' VITE_REACT_APP_VERSION="${build_version:-v0.0.0-dev}" bun run build
 
-FROM golang:1.26.10-alpine@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca AS builder2
+FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS builder2
 ENV GO111MODULE=on CGO_ENABLED=0 GOWORK=off
 
 ARG TARGETOS
